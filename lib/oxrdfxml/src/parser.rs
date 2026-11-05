@@ -874,12 +874,17 @@ impl<R> InternalRdfXmlParser<R> {
                         "<!ENTITY declarations should contain both an entity name and an entity value",
                     )
                 })?;
-                let input = input.trim_start().strip_prefix('\"').ok_or_else(|| {
-                    RdfXmlSyntaxError::msg("<!ENTITY values should be enclosed in double quotes")
-                })?;
-                let (entity_value, input) = input.split_once('"').ok_or_else(|| {
+                let input = input.trim_start();
+                let quote = input
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '"' | '\''))
+                    .ok_or_else(|| {
+                        RdfXmlSyntaxError::msg("<!ENTITY values should be enclosed in quotes")
+                    })?;
+                let (entity_value, input) = input[1..].split_once(quote).ok_or_else(|| {
                     RdfXmlSyntaxError::msg(
-                        "<!ENTITY declarations values should be enclosed in double quotes",
+                        "<!ENTITY declarations values should be enclosed in quotes",
                     )
                 })?;
                 input.trim_start().strip_prefix('>').ok_or_else(|| {
@@ -2127,5 +2132,36 @@ impl RdfVersion {
                 "The rdf:version value '{value}' is not supported, allowed values are '1.1' and '1.2'"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn test_single_quoted_entity_value() -> Result<(), Box<dyn Error>> {
+        let triples = RdfXmlParser::new()
+            .for_slice(
+                "<?xml version=\"1.0\"?>\n\
+                 <!DOCTYPE rdf:RDF [<!ENTITY ex 'http://example.org/'>]>\n\
+                 <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                 xmlns:ex=\"&ex;\">\n\
+                 <rdf:Description rdf:about=\"&ex;a\"><ex:p rdf:resource=\"&ex;b\"/>\
+                 </rdf:Description>\n\
+                 </rdf:RDF>",
+            )
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            triples,
+            [Triple::new(
+                NamedNode::new_unchecked("http://example.org/a"),
+                NamedNode::new_unchecked("http://example.org/p"),
+                NamedNode::new_unchecked("http://example.org/b"),
+            )]
+        );
+        Ok(())
     }
 }
