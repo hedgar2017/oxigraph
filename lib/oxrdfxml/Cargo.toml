@@ -20,7 +20,7 @@ async-tokio = ["dep:tokio", "quick-xml/async-tokio"]
 oxilangtag.workspace = true
 oxiri.workspace = true
 oxrdf.workspace = true
-quick-xml.workspace = true
+quick-xml = { workspace = true, features = ["encoding"] }
 thiserror.workspace = true
 tokio = { workspace = true, optional = true, features = ["io-util"] }
 

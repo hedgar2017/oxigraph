@@ -840,11 +840,14 @@ impl<R> InternalRdfXmlParser<R> {
             Event::CData(event) => self.parse_text_event(&event.escape()?),
             Event::Comment(_) | Event::PI(_) => Ok(()),
             Event::Decl(decl) => {
+                // The reader decodes each event in the encoding of the XML declaration.
                 if let Some(encoding) = decl.encoding() {
-                    if !is_utf8(&encoding?) {
-                        return Err(RdfXmlSyntaxError::msg(
-                            "Only UTF-8 is supported by the RDF/XML parser",
-                        )
+                    let encoding = encoding?;
+                    if decl.encoder().is_none() {
+                        return Err(RdfXmlSyntaxError::msg(format!(
+                            "{}: an unknown encoding",
+                            String::from_utf8_lossy(&encoding)
+                        ))
                         .into());
                     }
                 }
@@ -2093,18 +2096,6 @@ fn is_whitespace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
 
-fn is_utf8(encoding: &[u8]) -> bool {
-    matches!(
-        encoding.to_ascii_lowercase().as_slice(),
-        b"unicode-1-1-utf-8"
-            | b"unicode11utf8"
-            | b"unicode20utf8"
-            | b"utf-8"
-            | b"utf8"
-            | b"x-unicode20utf8"
-    )
-}
-
 #[cfg(feature = "rdf-12")]
 #[derive(Copy, Clone)]
 enum RdfVersion {
@@ -2163,5 +2154,37 @@ mod tests {
             )]
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_encoding_of_xml_declaration() -> Result<(), Box<dyn Error>> {
+        let triples = RdfXmlParser::new()
+            .for_slice(
+                b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n\
+                  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                  xmlns:ex=\"http://example.org/\">\n\
+                  <rdf:Description rdf:about=\"http://example.org/a\"><ex:p>caf\xE9</ex:p>\
+                  </rdf:Description>\n\
+                  </rdf:RDF>",
+            )
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            triples,
+            [Triple::new(
+                NamedNode::new_unchecked("http://example.org/a"),
+                NamedNode::new_unchecked("http://example.org/p"),
+                Literal::new_simple_literal("caf\u{e9}"),
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unknown_encoding() {
+        let error = RdfXmlParser::new()
+            .for_slice("<?xml version=\"1.0\" encoding=\"unknown\"?><rdf:RDF/>")
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown: an unknown encoding"));
     }
 }
