@@ -1988,6 +1988,28 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     }
                 }
             },
+            AggregateExpression::CustomFunctionCall {
+                name,
+                args,
+                distinct,
+            } => {
+                let Some(function) = self.custom_aggregate_functions.get(name) else {
+                    return Err(QueryEvaluationError::UnsupportedCustomFunction(
+                        name.clone(),
+                    ));
+                };
+                let evaluators = args
+                    .iter()
+                    .map(|arg| self.expression_evaluator(arg, encoded_variables, stat_children))
+                    .collect::<Result<Rc<[_]>, _>>()?;
+                let function = Arc::clone(function);
+                let is_distinct = *distinct;
+                Box::new(move || AccumulatorWrapper::Arguments {
+                    evaluators: Rc::clone(&evaluators),
+                    seen: is_distinct.then(FxHashSet::default),
+                    accumulator: Some(function()),
+                })
+            }
         })
     }
 
@@ -2374,6 +2396,14 @@ enum AccumulatorWrapper<'a, T> {
         evaluator: Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>,
         accumulator: Option<Box<dyn Accumulator>>,
     },
+    /// A custom aggregate function with several arguments, or with none
+    Arguments {
+        #[expect(clippy::type_complexity)]
+        evaluators: Rc<[Rc<dyn Fn(&InternalTuple<T>) -> Option<ExpressionTerm> + 'a>]>,
+        /// The arguments already accumulated, for `DISTINCT`
+        seen: Option<FxHashSet<Vec<ExpressionTerm>>>,
+        accumulator: Option<Box<dyn AggregateFunctionAccumulator + Send + Sync>>,
+    },
 }
 
 impl<T: Clone + Eq + Hash> AccumulatorWrapper<'_, T> {
@@ -2445,6 +2475,31 @@ impl<T: Clone + Eq + Hash> AccumulatorWrapper<'_, T> {
                     accumulator.accumulate(value);
                 }
             }
+            Self::Arguments {
+                evaluators,
+                seen,
+                accumulator,
+            } => {
+                let Some(function) = accumulator else {
+                    return; // Already failed
+                };
+                let Some(arguments) = evaluators
+                    .iter()
+                    .map(|evaluator| evaluator(tuple))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    *accumulator = None;
+                    return;
+                };
+                if let Some(seen) = seen
+                    && !seen.insert(arguments.clone())
+                {
+                    return;
+                }
+                if !function.accumulate_arguments(arguments.into_iter().map(Into::into).collect()) {
+                    *accumulator = None;
+                }
+            }
         }
     }
 
@@ -2460,6 +2515,7 @@ impl<T: Clone + Eq + Hash> AccumulatorWrapper<'_, T> {
             Self::Expression { accumulator, .. } | Self::DistinctExpression { accumulator, .. } => {
                 accumulator?.finish()
             }
+            Self::Arguments { accumulator, .. } => Some(accumulator?.finish()?.into()),
         }
     }
 }

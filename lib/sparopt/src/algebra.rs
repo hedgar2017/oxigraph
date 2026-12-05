@@ -1602,6 +1602,12 @@ pub enum AggregateExpression {
         expr: Expression,
         distinct: bool,
     },
+    /// A custom aggregate function with several arguments, or with none.
+    CustomFunctionCall {
+        name: NamedNode,
+        args: Vec<Expression>,
+        distinct: bool,
+    },
 }
 
 impl AggregateExpression {
@@ -1622,6 +1628,18 @@ impl AggregateExpression {
                 expr: Expression::from_sparql_algebra(expr, graph_name),
                 distinct: *distinct,
             },
+            AlAggregateExpression::CustomFunctionCall {
+                name,
+                args,
+                distinct,
+            } => Self::CustomFunctionCall {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| Expression::from_sparql_algebra(arg, graph_name))
+                    .collect(),
+                distinct: *distinct,
+            },
         }
     }
 }
@@ -1639,6 +1657,15 @@ impl From<&AggregateExpression> for AlAggregateExpression {
             } => Self::FunctionCall {
                 name: name.clone(),
                 expr: expr.into(),
+                distinct: *distinct,
+            },
+            AggregateExpression::CustomFunctionCall {
+                name,
+                args,
+                distinct,
+            } => Self::CustomFunctionCall {
+                name: name.clone(),
+                args: args.iter().map(Into::into).collect(),
                 distinct: *distinct,
             },
         }

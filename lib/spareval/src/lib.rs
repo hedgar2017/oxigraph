@@ -896,6 +896,64 @@ pub(crate) type CustomAggregateFunctionRegistry = HashMap<
 /// See [`QueryEvaluator::with_custom_aggregate_function`] for an example.
 pub trait AggregateFunctionAccumulator {
     fn accumulate(&mut self, element: Term);
+
+    /// Accumulates the arguments of a solution, for a function call with several arguments or with none.
+    ///
+    /// Returns `false` if the function does not take these arguments: its result is then an error.
+    /// This is the default.
+    ///
+    /// Example with a function that sums the products of its two arguments:
+    /// ```
+    /// use oxrdf::{Dataset, Literal, NamedNode, Term};
+    /// use spareval::{AggregateFunctionAccumulator, QueryEvaluator, QueryResults};
+    /// use spargebra::SparqlParser;
+    ///
+    /// struct ProductSumAccumulator {
+    ///     sum: i64,
+    /// }
+    ///
+    /// impl AggregateFunctionAccumulator for ProductSumAccumulator {
+    ///     fn accumulate(&mut self, _element: Term) {}
+    ///
+    ///     fn accumulate_arguments(&mut self, arguments: Vec<Term>) -> bool {
+    ///         let [Term::Literal(left), Term::Literal(right)] = &arguments[..] else {
+    ///             return false;
+    ///         };
+    ///         let (Ok(left), Ok(right)) = (left.value().parse::<i64>(), right.value().parse::<i64>())
+    ///         else {
+    ///             return false;
+    ///         };
+    ///         self.sum += left * right;
+    ///         true
+    ///     }
+    ///
+    ///     fn finish(&mut self) -> Option<Term> {
+    ///         Some(Literal::from(self.sum).into())
+    ///     }
+    /// }
+    ///
+    /// let name = NamedNode::new("http://example.com/productSum")?;
+    /// let evaluator = QueryEvaluator::new()
+    ///     .with_custom_aggregate_function(name.clone(), || Box::new(ProductSumAccumulator { sum: 0 }));
+    /// let query = SparqlParser::new()
+    ///     .with_custom_aggregate_function(name)
+    ///     .parse_query(
+    ///         "SELECT (<http://example.com/productSum>(?v, 10) AS ?r) WHERE { VALUES ?v { 1 2 3 } }",
+    ///     )?;
+    /// if let QueryResults::Solutions(mut solutions) =
+    ///     evaluator.prepare(&query).execute(&Dataset::new())?
+    /// {
+    ///     assert_eq!(
+    ///         solutions.next().unwrap()?.get("r"),
+    ///         Some(&Literal::from(60).into())
+    ///     );
+    /// }
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    fn accumulate_arguments(&mut self, _arguments: Vec<Term>) -> bool {
+        false
+    }
+
     fn finish(&mut self) -> Option<Term>;
 }
 

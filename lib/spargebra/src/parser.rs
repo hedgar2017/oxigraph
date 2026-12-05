@@ -2369,6 +2369,20 @@ parser! {
                 } else {
                     Err("This custom function is a regular function and not an aggregate function")
                 }
+            } /
+            name:iri() _ "(" _ i("DISTINCT") _ args:ArgList_item() **<2,> ("," _) ")" {?
+                if state.custom_aggregate_functions.contains(&name) {
+                    Ok(AggregateExpression::CustomFunctionCall { name, args, distinct: true })
+                } else {
+                    Err("This custom function is a regular function and not an aggregate function")
+                }
+            } /
+            name:iri() _ args:ArgList() {?
+                if state.custom_aggregate_functions.contains(&name) {
+                    Ok(AggregateExpression::CustomFunctionCall { name, args, distinct: false })
+                } else {
+                    Err("This custom function is a regular function and not an aggregate function")
+                }
             }
 
         rule iriOrFunction() -> Expression =

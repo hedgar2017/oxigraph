@@ -1330,6 +1330,12 @@ pub enum AggregateExpression {
         expr: Expression,
         distinct: bool,
     },
+    /// A custom aggregate function with several arguments, or with none.
+    CustomFunctionCall {
+        name: NamedNode,
+        args: Vec<Expression>,
+        distinct: bool,
+    },
 }
 
 impl AggregateExpression {
@@ -1372,12 +1378,33 @@ impl AggregateExpression {
                 expr.fmt_sse(f)?;
                 f.write_str(")")
             }
+            Self::CustomFunctionCall {
+                name,
+                args,
+                distinct,
+            } => {
+                write!(f, "({name}")?;
+                if *distinct {
+                    f.write_str(" distinct")?;
+                }
+                for arg in args {
+                    f.write_str(" ")?;
+                    arg.fmt_sse(f)?;
+                }
+                f.write_str(")")
+            }
         }
     }
 
     fn lookup_used_variables<'a>(&'a self, callback: &mut impl FnMut(&'a Variable)) {
-        if let Self::FunctionCall { expr, .. } = self {
-            expr.lookup_used_variable(callback);
+        match self {
+            Self::CountSolutions { .. } => (),
+            Self::FunctionCall { expr, .. } => expr.lookup_used_variable(callback),
+            Self::CustomFunctionCall { args, .. } => {
+                for arg in args {
+                    arg.lookup_used_variable(callback);
+                }
+            }
         }
     }
 }
@@ -1426,6 +1453,23 @@ impl fmt::Display for AggregateExpression {
                 } else {
                     write!(f, "{name}({expr})")
                 }
+            }
+            Self::CustomFunctionCall {
+                name,
+                args,
+                distinct,
+            } => {
+                write!(f, "{name}(")?;
+                if *distinct {
+                    f.write_str("DISTINCT ")?;
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
             }
         }
     }
