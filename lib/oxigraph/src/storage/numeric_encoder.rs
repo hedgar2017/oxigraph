@@ -612,7 +612,10 @@ impl From<LiteralRef<'_>> for EncodedTerm {
             }
             _ => None,
         };
-        match native_encoding {
+        // A native encoding only for a literal that it gives back: with the datatype of the
+        // encoding and with its canonical lexical form. Each other literal keeps its lexical form
+        // and its datatype, so that the store has each statement as it is written.
+        match native_encoding.filter(|term| term.gives_back(literal)) {
             Some(term) => term,
             None => {
                 if let Ok(value) = SmallString::try_from(value) {
@@ -628,6 +631,33 @@ impl From<LiteralRef<'_>> for EncodedTerm {
                 }
             }
         }
+    }
+}
+
+impl EncodedTerm {
+    /// Whether the decoding of a native encoding of a literal is the literal: each other
+    /// encoding has its lexical form, its language and its datatype as they are.
+    fn gives_back(&self, literal: LiteralRef<'_>) -> bool {
+        let decoded = match self {
+            Self::BooleanLiteral(value) => Literal::from(*value),
+            Self::FloatLiteral(value) => Literal::from(*value),
+            Self::DoubleLiteral(value) => Literal::from(*value),
+            Self::IntegerLiteral(value) => Literal::from(*value),
+            Self::DecimalLiteral(value) => Literal::from(*value),
+            Self::DateTimeLiteral(value) => Literal::from(*value),
+            Self::DateLiteral(value) => Literal::from(*value),
+            Self::TimeLiteral(value) => Literal::from(*value),
+            Self::GYearMonthLiteral(value) => Literal::from(*value),
+            Self::GYearLiteral(value) => Literal::from(*value),
+            Self::GMonthDayLiteral(value) => Literal::from(*value),
+            Self::GDayLiteral(value) => Literal::from(*value),
+            Self::GMonthLiteral(value) => Literal::from(*value),
+            Self::DurationLiteral(value) => Literal::from(*value),
+            Self::YearMonthDurationLiteral(value) => Literal::from(*value),
+            Self::DayTimeDurationLiteral(value) => Literal::from(*value),
+            _ => return true,
+        };
+        decoded.as_ref() == literal
     }
 }
 
