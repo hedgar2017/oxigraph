@@ -320,6 +320,10 @@ impl VariableTypes {
             .unwrap_or(VariableType::UNDEF)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
     pub fn set(&mut self, variable: Variable, t: VariableType) {
         self.inner.insert(variable, t);
     }

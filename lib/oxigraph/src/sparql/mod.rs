@@ -22,7 +22,7 @@ use crate::store::{Store, Transaction};
 use oxrdf::IriParseError;
 pub use oxrdf::{Variable, VariableNameParseError};
 pub use spareval::{
-    AggregateFunctionAccumulator, CancellationToken, DefaultServiceHandler, JoinStrategy,
+    AggregateFunctionAccumulator, CancellationToken, DefaultServiceHandler,
     QueryDatasetSpecification, QueryEvaluationError, QueryExplanation, QueryResults, QuerySolution,
     QuerySolutionIter, QueryTripleIter, ServiceHandler,
 };
@@ -345,24 +345,6 @@ impl SparqlEvaluator {
     /// ```
     pub fn with_cancellation_token(mut self, cancellation_token: CancellationToken) -> Self {
         self.inner = self.inner.with_cancellation_token(cancellation_token);
-        self
-    }
-
-    /// How the order of the joins of the query is chosen.
-    ///
-    /// ```
-    /// use oxigraph::sparql::{JoinStrategy, SparqlEvaluator};
-    /// use oxigraph::store::Store;
-    ///
-    /// SparqlEvaluator::new()
-    ///     .with_join_strategy(JoinStrategy::Lookups)
-    ///     .parse_query("SELECT * WHERE { ?s ?p ?o }")?
-    ///     .on_store(&Store::new()?)
-    ///     .execute()?;
-    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
-    /// ```
-    pub fn with_join_strategy(mut self, strategy: JoinStrategy) -> Self {
-        self.inner = self.inner.with_join_strategy(strategy);
         self
     }
 

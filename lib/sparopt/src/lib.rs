@@ -6,7 +6,8 @@
 
 pub use crate::optimizer::{COUNTED_QUADS, EQUALITY_KEY, Optimizer};
 pub use crate::statistics::{
-    JoinStrategy, PathConstants, QuadPatternConstants, QuadPatternStatistics, Statistics,
+    PathConstants, QuadPatternConstants, QuadPatternStatistics, SampledSolutions, SolutionSample,
+    SolutionSampler, Statistics,
 };
 
 pub mod algebra;

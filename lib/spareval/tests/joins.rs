@@ -1,9 +1,10 @@
-//! Each strategy of the joins gives the solutions of the evaluation without any optimization.
+//! The planned joins give the solutions of the evaluation without any optimization.
 
 use oxrdf::{Dataset, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
-use spareval::{JoinStrategy, QueryEvaluator, QueryResults};
+use spareval::{CancellationToken, QueryEvaluator, QueryResults};
 use spargebra::SparqlParser;
 use std::error::Error;
+use std::time::Duration;
 
 const PREFIXES: &str =
     "PREFIX ex: <http://example.com/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> ";
@@ -145,7 +146,9 @@ fn solutions(
     query: &str,
     dataset: &Dataset,
 ) -> Result<Vec<String>, Box<dyn Error>> {
-    let query = SparqlParser::new().parse_query(&format!("{PREFIXES}{query}"))?;
+    let query = SparqlParser::new()
+        .parse_query(&format!("{PREFIXES}{query}"))
+        .map_err(|error| format!("{error}: {query}"))?;
     let QueryResults::Solutions(solutions) = evaluator.prepare(&query).execute(dataset)? else {
         return Err("not a SELECT query".into());
     };
@@ -164,7 +167,7 @@ fn solutions(
 }
 
 #[test]
-fn each_strategy_gives_the_solutions_without_optimizations() -> Result<(), Box<dyn Error>> {
+fn the_joins_give_the_solutions_without_optimizations() -> Result<(), Box<dyn Error>> {
     let dataset = dataset();
     for query in QUERIES {
         let expected = solutions(
@@ -173,22 +176,189 @@ fn each_strategy_gives_the_solutions_without_optimizations() -> Result<(), Box<d
             &dataset,
         )?;
         assert!(!expected.is_empty(), "No solution: {query}");
-        for strategy in [
-            JoinStrategy::Cheapest,
-            JoinStrategy::Careful,
-            JoinStrategy::Lookups,
+        for evaluator in [
+            QueryEvaluator::new().with_dataset_statistics(),
+            QueryEvaluator::new(),
         ] {
+            assert_eq!(solutions(&evaluator, query, &dataset)?, expected, "{query}");
+        }
+    }
+    Ok(())
+}
+
+/// A generator of pseudo-random numbers, the same ones for each seed
+struct Numbers(u64);
+
+impl Numbers {
+    fn next(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % u64::try_from(end).unwrap()).unwrap()
+    }
+}
+
+/// A graph of any shape: some of its terms are in very many of its quads and others in one
+fn any_dataset(numbers: &mut Numbers) -> Dataset {
+    let mut dataset = Dataset::new();
+    let terms = 20 + numbers.next(60);
+    for _ in 0..(100 + numbers.next(500)) {
+        let mut term = |is_object: bool| {
+            // Half of the time one of only three terms
+            let i = if numbers.next(2) == 0 {
+                numbers.next(3)
+            } else {
+                numbers.next(terms)
+            };
+            if is_object && i % 5 == 4 {
+                Term::from(Literal::from(if i % 2 == 0 {
+                    format!("Value {}", i % 7)
+                } else {
+                    format!("value {}", i % 7)
+                }))
+            } else {
+                ex(&format!("t{i}")).into()
+            }
+        };
+        let (Term::NamedNode(subject), object) = (term(false), term(true)) else {
+            continue;
+        };
+        let predicate = ex(["p", "q", "r", "s"][numbers.next(4)]);
+        dataset.insert(&Quad::new(
+            subject,
+            predicate,
+            object,
+            GraphName::DefaultGraph,
+        ));
+    }
+    dataset
+}
+
+/// A query of any shape on the terms of such a graph
+fn any_query(numbers: &mut Numbers) -> String {
+    fn pattern(numbers: &mut Numbers, depth: usize) -> String {
+        const VARIABLES: [&str; 5] = ["?a", "?b", "?c", "?d", "?e"];
+        const PATHS: [&str; 9] = [
+            "ex:p",
+            "ex:q",
+            "ex:r",
+            "ex:s",
+            "ex:p*",
+            "ex:q+",
+            "(ex:p|ex:q)*",
+            "ex:r/ex:s*",
+            "^ex:s",
+        ];
+        let mut query = String::new();
+        for _ in 0..(1 + numbers.next(3)) {
+            let subject = if numbers.next(8) == 0 {
+                format!("ex:t{}", numbers.next(6))
+            } else {
+                VARIABLES[numbers.next(5)].to_owned()
+            };
+            let path = if numbers.next(12) == 0 {
+                "?y"
+            } else {
+                PATHS[numbers.next(PATHS.len())]
+            };
+            let object = if numbers.next(6) == 0 {
+                format!("ex:t{}", numbers.next(6))
+            } else {
+                VARIABLES[numbers.next(5)].to_owned()
+            };
+            query += &format!("{subject} {path} {object} . ");
+        }
+        for _ in 0..numbers.next(3) {
+            let first = numbers.next(5);
+            let a = VARIABLES[first];
+            let b = VARIABLES[(first + 1 + numbers.next(4)) % 5];
+            let i = numbers.next(6);
+            let kind = numbers.next(if depth == 0 { 7 } else { 12 });
+            query += &match kind {
+                0 => format!("FILTER({a} != {b}) "),
+                1 => format!("FILTER(LCASE(STR({a})) = LCASE(STR({b}))) "),
+                2 => format!("FILTER({a} IN (ex:t{i}, ex:t{})) ", i + 1),
+                3 => format!("FILTER(isIRI({a}) || {a} = {b}) "),
+                4 => format!("VALUES {a} {{ ex:t{i} ex:t{} }} ", i + 1),
+                5 => format!("FILTER(CONTAINS(STR({a}), \"{i}\")) "),
+                6 => format!("FILTER(STR({a}) < STR({b})) "),
+                7 => format!("OPTIONAL {{ {} }} ", pattern(numbers, depth - 1)),
+                8 => format!("FILTER NOT EXISTS {{ {} }} ", pattern(numbers, depth - 1)),
+                9 => format!(
+                    "{{ {} }} UNION {{ {} }} ",
+                    pattern(numbers, depth - 1),
+                    pattern(numbers, depth - 1)
+                ),
+                10 => format!("MINUS {{ {} }} ", pattern(numbers, depth - 1)),
+                _ => format!(
+                    "{{ SELECT DISTINCT {a} {b} WHERE {{ {} }} }} ",
+                    pattern(numbers, depth - 1)
+                ),
+            };
+        }
+        query
+    }
+    format!(
+        "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?a) AS ?na) (COUNT(DISTINCT ?b) AS ?nb) (COUNT(DISTINCT ?c) AS ?nc) WHERE {{ {} }}",
+        pattern(numbers, 2)
+    )
+}
+
+#[test]
+fn the_joins_of_any_query_on_any_graph_give_the_solutions_without_optimizations()
+-> Result<(), Box<dyn Error>> {
+    let count: u64 = std::env::var("JOIN_TESTS").map_or(300, |count| count.parse().unwrap());
+    let mut compared = 0;
+    for seed in 1..=count {
+        let mut numbers = Numbers(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let dataset = any_dataset(&mut numbers);
+        for _ in 0..4 {
+            let query = any_query(&mut numbers);
+            let Some(expected) = within_a_second(
+                QueryEvaluator::new().without_optimizations(),
+                &query,
+                &dataset,
+            ) else {
+                continue; // Too many solutions to compare
+            };
+            let expected = expected?;
+            compared += 1;
             for evaluator in [
                 QueryEvaluator::new().with_dataset_statistics(),
                 QueryEvaluator::new(),
             ] {
                 assert_eq!(
-                    solutions(&evaluator.with_join_strategy(strategy), query, &dataset)?,
+                    solutions(&evaluator, &query, &dataset)?,
                     expected,
-                    "{strategy:?}: {query}"
+                    "seed {seed}: {query}"
                 );
             }
         }
     }
+    assert!(compared > count, "{compared}");
     Ok(())
+}
+
+/// The solutions, `None` if their evaluation takes more than a second
+fn within_a_second(
+    evaluator: QueryEvaluator,
+    query: &str,
+    dataset: &Dataset,
+) -> Option<Result<Vec<String>, Box<dyn Error>>> {
+    let token = CancellationToken::new();
+    let evaluator = evaluator.with_cancellation_token(token.clone());
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let timer = token.clone();
+        scope.spawn(move || {
+            if receiver.recv_timeout(Duration::from_secs(1)).is_err() {
+                timer.cancel();
+            }
+        });
+        let result = solutions(&evaluator, query, dataset);
+        // The error of a cancelled `EXISTS` is not the one of the query
+        let is_whole = !token.is_cancelled();
+        let _ = sender.send(());
+        is_whole.then_some(result)
+    })
 }

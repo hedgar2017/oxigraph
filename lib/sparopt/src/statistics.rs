@@ -1,9 +1,12 @@
 use crate::algebra::{Expression, GraphPattern};
-use crate::optimizer::{constants_of_variable, has_closure, with_constant};
-use oxrdf::NamedNode;
+use crate::optimizer::{constants_of_variable, has_closure, with_constant, with_filters_pushed};
+use crate::type_inference::{VariableType, VariableTypes};
+use oxrdf::{NamedNode, Variable};
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{GroundTermPattern, NamedNodePattern};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// The constants of a quad pattern: its subject, its predicate and its object, `None` for a variable,
 /// and whether it is on named graphs
@@ -83,44 +86,84 @@ pub struct QuadPatternStatistics {
     pub per_object_of_quad: usize,
 }
 
-/// How the order of the joins is chosen
-///
-/// No estimate is right for each query: with different strategies, the evaluations of a query may
-/// run beside each other until the first of them ends.
-#[derive(Eq, PartialEq, Debug, Clone, Copy, Default)]
-pub enum JoinStrategy {
-    /// By the least cost for the mean sizes
-    #[default]
-    Cheapest,
-    /// By the least cost, for the values of variables that are in many quads
-    Careful,
-    /// One pattern after the other from the smallest one, each looked up for each solution before it
-    Lookups,
+/// Some solutions of a part of a query
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub struct SolutionSample {
+    /// Which ones they are for the sampler
+    pub index: usize,
+    /// Their count, the first ones of the sampler for less than all of them
+    pub len: usize,
+}
+
+/// Some solutions of a pattern
+pub struct SampledSolutions {
+    pub sample: SolutionSample,
+    /// The mean count of the solutions for one solution of the input
+    pub mean: f64,
+    /// Whether all the solutions were counted
+    pub is_whole: bool,
+    /// Whether the count ended at the limit of the quads
+    pub is_cut: bool,
+    /// The mean count of the look ups and of the quads that the evaluation read for one solution of
+    /// the input, after the first ones: what it keeps of them is read only once
+    pub read: f64,
+}
+
+/// The evaluation of parts of a query for a few solutions, to count them in place of an estimate
+pub trait SolutionSampler {
+    /// Some solutions of a pattern for each solution of `input`, or without one. `None` if it reads
+    /// more than `limit` quads or has an error.
+    fn solutions(
+        &self,
+        input: Option<&SolutionSample>,
+        pattern: &GraphPattern,
+        limit: usize,
+    ) -> Option<SampledSolutions>;
+
+    /// The count of the quads that were read for all the solutions so far
+    fn read(&self) -> usize;
+
+    /// The solutions for which a filter is true
+    fn filtered(&self, solutions: &SolutionSample, filter: &Expression) -> Option<SolutionSample>;
+
+    /// A few of the solutions
+    fn few(&self, solutions: &SolutionSample) -> SolutionSample;
 }
 
 /// The statistics of the quad patterns of a query in its dataset, by their constants
 ///
 /// Without the ones of a quad pattern the optimizer takes an estimate that is the same for each dataset.
-#[derive(Debug, Clone, Default)]
-pub struct Statistics {
-    patterns: HashMap<QuadPatternConstants, QuadPatternStatistics>,
-    paths: HashMap<PathConstants, QuadPatternStatistics>,
-    strategy: JoinStrategy,
+#[derive(Clone, Default)]
+pub struct Statistics<'a> {
+    patterns: Rc<HashMap<QuadPatternConstants, QuadPatternStatistics>>,
+    paths: Rc<HashMap<PathConstants, QuadPatternStatistics>>,
+    sampler: Option<&'a dyn SolutionSampler>,
+    /// Solutions for each of which the pattern is evaluated, `None` for a pattern on its own
+    input: Option<SolutionSample>,
+    /// The counts of the solutions and the costs of the joins that are already planned
+    planned: Rc<RefCell<HashMap<PlannedJoin, (f64, f64)>>>,
 }
 
-impl Statistics {
-    #[must_use]
-    pub fn with_strategy(mut self, strategy: JoinStrategy) -> Self {
-        self.strategy = strategy;
-        self
-    }
+/// A join and its variables that have a value before it
+type PlannedJoin = (GraphPattern, Vec<Variable>);
 
-    pub(crate) fn strategy(&self) -> JoinStrategy {
-        self.strategy
-    }
+/// The variables of a pattern that have a value before it
+fn known_variables(pattern: &GraphPattern, input_types: &VariableTypes) -> Vec<Variable> {
+    let mut variables = Vec::new();
+    pattern.lookup_used_variables(&mut |variable| {
+        if input_types.get(variable) != VariableType::UNDEF && !variables.contains(variable) {
+            variables.push(variable.clone());
+        }
+    });
+    variables
+}
+
+impl<'a> Statistics<'a> {
+    /// The most quads that are read for the solutions before a part
+    const QUADS_OF_INPUT: usize = 20_000;
 
     pub fn insert(&mut self, pattern: QuadPatternConstants, statistics: QuadPatternStatistics) {
-        self.patterns.insert(pattern, statistics);
+        Rc::make_mut(&mut self.patterns).insert(pattern, statistics);
     }
 
     pub(crate) fn get(&self, pattern: &QuadPatternConstants) -> Option<QuadPatternStatistics> {
@@ -128,11 +171,104 @@ impl Statistics {
     }
 
     pub fn insert_path(&mut self, path: PathConstants, statistics: QuadPatternStatistics) {
-        self.paths.insert(path, statistics);
+        Rc::make_mut(&mut self.paths).insert(path, statistics);
     }
 
     pub(crate) fn get_path(&self, path: &PathConstants) -> Option<QuadPatternStatistics> {
         self.paths.get(path).copied()
+    }
+
+    /// The count of the solutions and the cost of a join that is already planned
+    pub(crate) fn planned(
+        &self,
+        pattern: &GraphPattern,
+        input_types: &VariableTypes,
+    ) -> Option<(f64, f64)> {
+        if self.is_empty()
+            || matches!(
+                pattern,
+                GraphPattern::QuadPattern { .. }
+                    | GraphPattern::Path { .. }
+                    | GraphPattern::Values { .. }
+            )
+        {
+            return None;
+        }
+        let planned = self.planned.borrow();
+        if planned.is_empty() {
+            return None;
+        }
+        planned
+            .get(&(pattern.clone(), known_variables(pattern, input_types)))
+            .copied()
+    }
+
+    pub(crate) fn insert_planned(
+        &self,
+        pattern: &GraphPattern,
+        input_types: &VariableTypes,
+        rows: f64,
+        cost: f64,
+    ) {
+        if !self.is_empty() {
+            self.planned.borrow_mut().insert(
+                (pattern.clone(), known_variables(pattern, input_types)),
+                (rows, cost),
+            );
+        }
+    }
+
+    /// Whether there is none: then there is no cost of a join to compare
+    pub(crate) fn is_empty(&self) -> bool {
+        self.patterns.is_empty() && self.paths.is_empty()
+    }
+
+    #[must_use]
+    pub fn with_sampler(mut self, sampler: &'a dyn SolutionSampler) -> Self {
+        self.sampler = Some(sampler);
+        self
+    }
+
+    pub(crate) fn sampler(&self) -> Option<&'a dyn SolutionSampler> {
+        self.sampler
+    }
+
+    pub(crate) fn input(&self) -> Option<&SolutionSample> {
+        self.input.as_ref()
+    }
+
+    /// The statistics without the counts for some solutions
+    pub(crate) fn without_sampler(&self) -> Self {
+        Self {
+            sampler: None,
+            input: None,
+            ..self.clone()
+        }
+    }
+
+    /// The statistics for a pattern that is evaluated for each of these solutions
+    pub(crate) fn with_input(&self, input: SolutionSample) -> Self {
+        Self {
+            input: Some(input),
+            ..self.clone()
+        }
+    }
+
+    /// The statistics for a pattern that is evaluated for each solution of `pattern`
+    pub(crate) fn after(&self, pattern: &GraphPattern, input_types: &VariableTypes) -> Self {
+        let input = self.sampler.and_then(|sampler| {
+            let pattern = &with_filters_pushed(pattern, input_types);
+            let solutions = sampler
+                .solutions(self.input.as_ref(), pattern, Self::QUADS_OF_INPUT)?
+                .sample;
+            (solutions.len > 0).then(|| sampler.few(&solutions))
+        });
+        Self {
+            // Without some solutions there is nothing to count
+            sampler: self.sampler.filter(|_| input.is_some()),
+            input,
+            ..self.clone()
+        }
     }
 
     /// The quad patterns and the property paths of `pattern` whose statistics the optimizer takes

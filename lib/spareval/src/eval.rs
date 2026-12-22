@@ -28,7 +28,10 @@ use sparopt::algebra::{
     AggregateExpression, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
     MinusAlgorithm, OrderExpression,
 };
-use sparopt::{COUNTED_QUADS, PathConstants, QuadPatternStatistics, Statistics};
+use sparopt::{
+    COUNTED_QUADS, PathConstants, QuadPatternStatistics, SampledSolutions, SolutionSample,
+    SolutionSampler, Statistics,
+};
 use std::cell::{Cell, RefCell};
 use std::cmp::{Ordering, max};
 use std::fmt::Write;
@@ -49,6 +52,8 @@ struct EvalDataset<'a, D: QueryableDataset<'a>> {
     dataset: Rc<D>,
     specification: EncodedDatasetSpec<D::InternalTerm>,
     cancellation_token: CancellationToken,
+    /// The count of the quads that may still be read, `None` without a limit
+    limit: Option<Rc<Cell<usize>>>,
     _lifetime: PhantomData<&'a ()>,
 }
 
@@ -94,6 +99,7 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
             dataset: Rc::new(dataset),
             specification,
             cancellation_token,
+            limit: None,
             _lifetime: PhantomData,
         })
     }
@@ -107,10 +113,22 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
     ) -> impl Iterator<Item = Result<InternalQuad<D::InternalTerm>, QueryEvaluationError>> + use<'a, D>
     {
         let cancellation_token = self.cancellation_token.clone();
+        let limit = self.limit.clone();
+        if let Some(limit) = &limit {
+            // The look up itself
+            limit.set(limit.get().saturating_sub(1));
+        }
         self.dataset
             .internal_quads_for_pattern(subject, predicate, object, graph_name)
             .map(move |r| {
                 cancellation_token.ensure_alive()?;
+                if let Some(limit) = &limit {
+                    let left = limit
+                        .get()
+                        .checked_sub(1)
+                        .ok_or(QueryEvaluationError::Cancelled)?;
+                    limit.set(left);
+                }
                 r.map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
             })
     }
@@ -309,6 +327,7 @@ impl<'a, D: QueryableDataset<'a>> Clone for EvalDataset<'a, D> {
             dataset: Rc::clone(&self.dataset),
             specification: self.specification.clone(),
             cancellation_token: self.cancellation_token.clone(),
+            limit: self.limit.clone(),
             _lifetime: self._lifetime,
         }
     }
@@ -428,6 +447,180 @@ impl<T> IntoIterator for InternalTuple<T> {
 type InternalTuplesIterator<'a, T> =
     Box<dyn Iterator<Item = Result<InternalTuple<T>, QueryEvaluationError>> + 'a>;
 
+/// The evaluator of parts of a query for a few solutions, with a limit of the quads that it reads
+pub struct EvaluatorSampler<'a, D: QueryableDataset<'a>> {
+    evaluator: SimpleEvaluator<'a, D>,
+    /// The variables of the solutions, the same ones for all the parts
+    variables: RefCell<Vec<Variable>>,
+    samples: RefCell<Vec<Rc<[InternalTuple<D::InternalTerm>]>>>,
+    /// The quads that were read for all the parts
+    read: Cell<usize>,
+}
+
+impl<'a, D: QueryableDataset<'a>> EvaluatorSampler<'a, D> {
+    /// The most quads that are read for the filters of some solutions
+    const QUADS_OF_FILTER: usize = 20_000;
+    /// The most solutions of a part on its own
+    const SOLUTIONS: usize = 1_000;
+    /// The most solutions of a part for one solution
+    const SOLUTIONS_OF_ONE: usize = 200;
+    /// The most solutions for which a next part is evaluated
+    const FEW: usize = 48;
+
+    fn of(&self, sample: &SolutionSample) -> Rc<[InternalTuple<D::InternalTerm>]> {
+        Rc::clone(&self.samples.borrow()[sample.index])
+    }
+
+    fn add(&self, solutions: Vec<InternalTuple<D::InternalTerm>>) -> SolutionSample {
+        let mut samples = self.samples.borrow_mut();
+        let sample = SolutionSample {
+            index: samples.len(),
+            len: solutions.len(),
+        };
+        samples.push(solutions.into());
+        sample
+    }
+
+    /// Evaluates with a limit of the quads, with the count of the ones that it read
+    fn within_limit<T>(
+        &self,
+        quads: usize,
+        evaluate: impl FnOnce(&SimpleEvaluator<'a, D>) -> Option<T>,
+    ) -> Option<(T, usize)> {
+        let limit = self.evaluator.dataset.limit.as_ref()?;
+        limit.set(quads);
+        let result = evaluate(&self.evaluator);
+        let read = quads - limit.get();
+        self.read.set(self.read.get() + read);
+        Some((result?, read))
+    }
+}
+
+impl<'a, D: QueryableDataset<'a>> SolutionSampler for EvaluatorSampler<'a, D> {
+    fn solutions(
+        &self,
+        input: Option<&SolutionSample>,
+        pattern: &GraphPattern,
+        limit: usize,
+    ) -> Option<SampledSolutions> {
+        /// The most solutions for one solution that are counted
+        const COUNTED: usize = 100_000;
+
+        let ((sample, mean, read, is_whole, is_cut), _) =
+            self.within_limit(limit, |evaluator| {
+                let (evaluate, _) =
+                    evaluator.graph_pattern_evaluator(pattern, &mut self.variables.borrow_mut());
+                let evaluate = evaluate.ok()?;
+                let (inputs, most, counted) = match input {
+                    Some(input) => (self.of(input), Self::SOLUTIONS_OF_ONE, COUNTED),
+                    None => (
+                        Rc::from([InternalTuple::with_capacity(self.variables.borrow().len())]),
+                        Self::SOLUTIONS,
+                        Self::SOLUTIONS,
+                    ),
+                };
+                let inputs = &inputs[..input.map_or(1, |input| input.len)];
+                let mut solutions = Vec::new();
+                // The count for the inputs with all their solutions, and of these inputs
+                let (mut sum, mut ended) = (0_usize, 0_usize);
+                let mut of_last = 0;
+                let mut is_cut = false;
+                let left = || {
+                    evaluator
+                        .dataset
+                        .limit
+                        .as_ref()
+                        .map_or(0, |limit| limit.get())
+                };
+                let mut left_before = vec![left()];
+                for input in inputs {
+                    of_last = 0;
+                    let mut is_ended = true;
+                    for solution in evaluate(input.clone()) {
+                        let solution = match solution {
+                            Ok(solution) => solution,
+                            // No quads left, and not an error of the pattern
+                            Err(QueryEvaluationError::Cancelled) => {
+                                is_ended = false;
+                                is_cut = true;
+                                break;
+                            }
+                            Err(_) => return None,
+                        };
+                        if of_last < most {
+                            solutions.push(solution);
+                        } else if of_last >= counted {
+                            is_ended = false;
+                            break;
+                        }
+                        of_last += 1;
+                    }
+                    left_before.push(left());
+                    if !is_ended {
+                        break;
+                    }
+                    sum += of_last;
+                    ended += 1;
+                }
+                let float = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+                let is_whole = ended == inputs.len();
+                let mean = if is_whole {
+                    float(sum) / float(ended.max(1))
+                } else {
+                    // The one without an end has at least these
+                    float(sum + of_last) / float(ended + 1)
+                };
+                // The second half of the inputs
+                let half = &left_before[(left_before.len() - 1) / 2..];
+                let read = float(half[0] - half[half.len() - 1]) / float(max(half.len() - 1, 1));
+                Some((self.add(solutions), mean, read, is_whole, is_cut))
+            })?;
+        Some(SampledSolutions {
+            sample,
+            mean,
+            is_whole,
+            is_cut,
+            read,
+        })
+    }
+
+    fn read(&self) -> usize {
+        self.read.get()
+    }
+
+    fn filtered(&self, solutions: &SolutionSample, filter: &Expression) -> Option<SolutionSample> {
+        self.within_limit(Self::QUADS_OF_FILTER, |evaluator| {
+            let evaluate = evaluator
+                .effective_boolean_value_expression_evaluator(
+                    filter,
+                    &mut self.variables.borrow_mut(),
+                    &mut Vec::new(),
+                )
+                .ok()?;
+            let kept = self
+                .of(solutions)
+                .iter()
+                .filter(|solution| evaluate(solution).unwrap_or(false))
+                .cloned()
+                .collect();
+            Some(self.add(kept))
+        })
+        .map(|(kept, _)| kept)
+    }
+
+    fn few(&self, solutions: &SolutionSample) -> SolutionSample {
+        if solutions.len <= Self::FEW {
+            return *solutions;
+        }
+        let some = self.of(solutions);
+        self.add(
+            (0..Self::FEW)
+                .map(|i| some[i * some.len() / Self::FEW].clone())
+                .collect(),
+        )
+    }
+}
+
 pub struct SimpleEvaluator<'a, D: QueryableDataset<'a>> {
     dataset: EvalDataset<'a, D>,
     base_iri: Option<Arc<Iri<String>>>,
@@ -463,11 +656,32 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         })
     }
 
+    /// The evaluator of parts of a query for a few solutions
+    pub fn sampler(&self) -> EvaluatorSampler<'a, D> {
+        let mut dataset = self.dataset.clone();
+        dataset.limit = Some(Rc::new(Cell::new(0)));
+        EvaluatorSampler {
+            evaluator: Self {
+                dataset,
+                base_iri: self.base_iri.clone(),
+                now: self.now,
+                service_handler: Rc::default(),
+                custom_functions: Rc::clone(&self.custom_functions),
+                custom_aggregate_functions: Rc::clone(&self.custom_aggregate_functions),
+                run_stats: false,
+                explain: false,
+            },
+            variables: RefCell::default(),
+            samples: RefCell::default(),
+            read: Cell::new(0),
+        }
+    }
+
     /// The statistics of the quad patterns of a pattern in the dataset, each from at most
     /// [`COUNTED_QUADS`] of its quads and from the quads of a few of their subjects.
     ///
     /// A quad pattern with an error of the dataset has none: the evaluation gives the error.
-    pub fn statistics(&self, pattern: &GraphPattern) -> Statistics {
+    pub fn statistics(&self, pattern: &GraphPattern) -> Statistics<'static> {
         const SUBJECTS: usize = 16;
         /// The most quads of a term that are counted: for more of them, it is an estimate
         const COUNTED_BY_TERM: usize = 100;

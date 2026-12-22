@@ -2,7 +2,8 @@ use crate::algebra::{
     Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm, OrderExpression,
 };
 use crate::statistics::{
-    JoinStrategy, PathConstants, QuadPatternConstants, QuadPatternStatistics, Statistics, constant,
+    PathConstants, QuadPatternConstants, QuadPatternStatistics, SolutionSample, Statistics,
+    constant,
 };
 use crate::type_inference::{
     VariableType, VariableTypes, infer_expression_type, infer_graph_pattern_types,
@@ -11,9 +12,11 @@ use oxrdf::vocab::rdf;
 use oxrdf::{Literal, NamedNode, Variable};
 use spargebra::algebra::{Function, PropertyPathExpression};
 use spargebra::term::{GroundTerm, GroundTermPattern, NamedNodePattern};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::{max, min};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Optimizer;
@@ -26,17 +29,13 @@ const UNCOUNTED_PATHS: usize = 1_000_000_000_000_000;
 
 impl Optimizer {
     pub fn optimize_graph_pattern(pattern: GraphPattern) -> GraphPattern {
-        // Without statistics there is no cost to compare
-        Self::optimize_graph_pattern_with(
-            pattern,
-            &Statistics::default().with_strategy(JoinStrategy::Lookups),
-        )
+        Self::optimize_graph_pattern_with(pattern, &Statistics::default())
     }
 
     /// Optimizes the pattern for a dataset by the statistics of its quad patterns
     pub fn optimize_graph_pattern_with(
         pattern: GraphPattern,
-        statistics: &Statistics,
+        statistics: &Statistics<'_>,
     ) -> GraphPattern {
         let pattern = Self::normalize_pattern(pattern, &VariableTypes::default());
         // The size of each part is the one after its filters
@@ -526,7 +525,7 @@ impl Optimizer {
     }
 
     fn reorder_joins(
-        statistics: &Statistics,
+        statistics: &Statistics<'_>,
         pattern: GraphPattern,
         input_types: &VariableTypes,
     ) -> GraphPattern {
@@ -541,10 +540,10 @@ impl Optimizer {
             #[cfg(feature = "sep-0006")]
             GraphPattern::Lateral { left, right } => {
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
-                GraphPattern::lateral(
-                    Self::reorder_joins(statistics, *left, input_types),
-                    Self::reorder_joins(statistics, *right, &left_types),
-                )
+                let left = Self::reorder_joins(statistics, *left, input_types);
+                let right =
+                    Self::reorder_joins(&statistics.after(&left, input_types), *right, &left_types);
+                GraphPattern::lateral(left, right)
             }
             GraphPattern::LeftJoin {
                 left,
@@ -587,8 +586,11 @@ impl Optimizer {
                         let read_by_join =
                             estimate_graph_pattern_size(statistics, &right, input_types);
                         if lateral_cost <= join_cost.saturating_mul(100).max(read_by_join) {
-                            let right_for_lateral =
-                                Self::reorder_joins(statistics, (*right).clone(), &left_types);
+                            let right_for_lateral = Self::reorder_joins(
+                                &statistics.after(&left, input_types),
+                                (*right).clone(),
+                                &left_types,
+                            );
                             if is_fit_for_for_loop_join(
                                 &right_for_lateral,
                                 input_types,
@@ -647,8 +649,6 @@ impl Optimizer {
                 )
             }
             GraphPattern::Filter { inner, expression } => {
-                let expression =
-                    Self::reorder_expression(statistics, expression, &inner, input_types);
                 Self::reorder_join(statistics, *inner, conjuncts(expression), input_types)
             }
             GraphPattern::Union { inner } => GraphPattern::union_all(
@@ -704,7 +704,7 @@ impl Optimizer {
     /// the other from each of a few of the smallest children, it is the one with the least cost.
     /// Each child is planned for the variables that already have a value when it is evaluated.
     fn reorder_join(
-        statistics: &Statistics,
+        statistics: &Statistics<'_>,
         pattern: GraphPattern,
         mut filters: Vec<Expression>,
         input_types: &VariableTypes,
@@ -727,12 +727,7 @@ impl Optimizer {
                         &infer_graph_pattern_types(&inner, input_types.clone()),
                     ) =>
                 {
-                    filters.extend(conjuncts(Self::reorder_expression(
-                        statistics,
-                        expression,
-                        &inner,
-                        input_types,
-                    )));
+                    filters.extend(conjuncts(expression));
                     todo.push(*inner);
                 }
                 child => children.push(child),
@@ -744,7 +739,7 @@ impl Optimizer {
                 unique.push(filter);
             }
         }
-        let filters = unique;
+        let mut filters = unique;
         if children.is_empty() {
             return GraphPattern::filter(
                 GraphPattern::empty_singleton(),
@@ -758,7 +753,7 @@ impl Optimizer {
             .collect::<Vec<_>>();
         let planner = JoinPlanner {
             statistics,
-            equalities: if statistics.strategy() == JoinStrategy::Lookups {
+            equalities: if statistics.is_empty() {
                 Vec::new()
             } else {
                 filters
@@ -766,8 +761,10 @@ impl Optimizer {
                     .filter_map(|filter| ComputedEquality::new(filter, &children))
                     .collect()
             },
+            filters: &filters,
             children: &children,
             input_types,
+            counts: RefCell::default(),
         };
 
         let mut components = planner
@@ -776,6 +773,8 @@ impl Optimizer {
             .map(|members| planner.plan(&members))
             .collect::<Vec<_>>();
         components.sort_by(|a, b| a.rows.total_cmp(&b.rows));
+        let planned_rows = components.iter().map(|c| c.rows).product::<f64>();
+        let planned_cost = components.iter().map(|c| c.cost).sum::<f64>() + planned_rows;
         let has_input = |pattern: &GraphPattern| {
             let mut has_input = false;
             pattern.lookup_used_variables(&mut |v| has_input |= !input_types.get(v).undef);
@@ -811,12 +810,23 @@ impl Optimizer {
             })
             .unwrap()
             .0;
-        GraphPattern::filter(joined, Expression::and_all(filters))
+        // The patterns of an `EXISTS` are planned for the solutions of the join
+        if filters.iter().any(has_exists) {
+            let joined_types = infer_graph_pattern_types(&joined, input_types.clone());
+            let joined_statistics = statistics.after(&joined, input_types);
+            filters = filters
+                .into_iter()
+                .map(|filter| Self::reorder_exists(&joined_statistics, filter, &joined_types))
+                .collect();
+        }
+        let planned = GraphPattern::filter(joined, Expression::and_all(filters));
+        statistics.insert_planned(&planned, input_types, planned_rows, planned_cost);
+        planned
     }
 
     /// Reorders the joins of the `EXISTS` patterns of an expression on the solutions of `inner`.
     fn reorder_expression(
-        statistics: &Statistics,
+        statistics: &Statistics<'_>,
         expression: Expression,
         inner: &GraphPattern,
         input_types: &VariableTypes,
@@ -831,7 +841,7 @@ impl Optimizer {
     /// Reorders the joins of the `EXISTS` patterns of an expression: each of them is evaluated for
     /// a solution with the variables of `types`, like the right side of a for loop join.
     fn reorder_exists(
-        statistics: &Statistics,
+        statistics: &Statistics<'_>,
         expression: Expression,
         types: &VariableTypes,
     ) -> Expression {
@@ -876,6 +886,31 @@ impl Optimizer {
 #[expect(clippy::cast_precision_loss)]
 fn float(size: usize) -> f64 {
     size as f64
+}
+
+/// The pattern as it is evaluated: each filter as soon as its variables have a value
+pub(crate) fn with_filters_pushed<'a>(
+    pattern: &'a GraphPattern,
+    input_types: &VariableTypes,
+) -> Cow<'a, GraphPattern> {
+    if matches!(
+        pattern,
+        GraphPattern::QuadPattern { .. } | GraphPattern::Path { .. } | GraphPattern::Values { .. }
+    ) {
+        Cow::Borrowed(pattern)
+    } else {
+        Cow::Owned(Optimizer::push_filters(
+            pattern.clone(),
+            Vec::new(),
+            input_types,
+        ))
+    }
+}
+
+fn has_exists(expression: &Expression) -> bool {
+    let mut has_exists = false;
+    expression.visit_exists(&mut |_| has_exists = true);
+    has_exists
 }
 
 /// The function of the key of a value in a join by an equality: two equal values always have the same key.
@@ -966,7 +1001,7 @@ fn selectivity(filter: &Expression) -> f64 {
 
 /// The cost of the evaluation of a pattern once: the count of the solutions that its parts have
 fn estimate_cost(
-    statistics: &Statistics,
+    statistics: &Statistics<'_>,
     pattern: &GraphPattern,
     input_types: &VariableTypes,
 ) -> f64 {
@@ -975,6 +1010,9 @@ fn estimate_cost(
     /// The cost of a solution in the table of a hash join, to a look up in an index
     const HASHED: f64 = 0.5;
 
+    if let Some((_, cost)) = statistics.planned(pattern, input_types) {
+        return cost;
+    }
     let size = |pattern: &GraphPattern, types: &VariableTypes| {
         float(estimate_graph_pattern_size(statistics, pattern, types))
     };
@@ -1082,6 +1120,8 @@ struct JoinChild {
     pattern: GraphPattern,
     types: VariableTypes,
     variables: Vec<Variable>,
+    /// Its variables that have a value from before the join
+    inputs: Vec<Variable>,
     /// A variable of the child with its only values by the filters of the join
     constants: Option<(Variable, Vec<GroundTerm>)>,
     /// The part of its solutions that the filters of the join keep
@@ -1096,6 +1136,8 @@ struct ChildAccess {
     pattern: GraphPattern,
     /// The count of the solutions that it reads
     read: f64,
+    /// The count of its solutions before the filters
+    size: f64,
     /// The count of its solutions after the filters
     rows: f64,
 }
@@ -1135,6 +1177,11 @@ impl JoinChild {
         Self {
             pattern,
             types,
+            inputs: variables
+                .iter()
+                .filter(|variable| has_value(input_types, variable))
+                .cloned()
+                .collect(),
             variables,
             constants,
             selectivity: kept,
@@ -1145,7 +1192,7 @@ impl JoinChild {
     /// The count of the values of each of its variables in its `rows` solutions
     fn values(
         &self,
-        statistics: &Statistics,
+        statistics: &Statistics<'_>,
         input_types: &VariableTypes,
         rows: f64,
     ) -> HashMap<Variable, f64> {
@@ -1166,7 +1213,7 @@ impl JoinChild {
 
     /// The part of the solutions before the child that it keeps, if it gives none of its variables a
     /// value
-    fn matched(&self, statistics: &Statistics, known: &VariableTypes) -> f64 {
+    fn matched(&self, statistics: &Statistics<'_>, known: &VariableTypes) -> f64 {
         /// The part without a better estimate
         const MATCHED: f64 = 0.5;
 
@@ -1198,7 +1245,24 @@ impl JoinChild {
     }
 
     /// The plan of the child for the variables of `known`
-    fn access(&self, statistics: &Statistics, known: &VariableTypes) -> ChildAccess {
+    fn access(&self, statistics: &Statistics<'_>, known: &VariableTypes) -> ChildAccess {
+        // The solutions of the statistics have only the variables from before the join
+        let is_for_part = self
+            .variables
+            .iter()
+            .any(|variable| has_value(known, variable) && !self.is_input(variable));
+        if is_for_part {
+            self.access_with(&statistics.without_sampler(), known)
+        } else {
+            self.access_with(statistics, known)
+        }
+    }
+
+    fn is_input(&self, variable: &Variable) -> bool {
+        self.inputs.contains(variable)
+    }
+
+    fn access_with(&self, statistics: &Statistics<'_>, known: &VariableTypes) -> ChildAccess {
         let key = self
             .variables
             .iter()
@@ -1212,19 +1276,11 @@ impl JoinChild {
         };
         let pattern = Optimizer::reorder_joins(statistics, self.pattern.clone(), known);
         let size_of_pattern = size(&pattern, known);
-        let read = match pattern {
-            GraphPattern::Values { .. } | GraphPattern::Path { .. } => size_of_pattern,
-            GraphPattern::QuadPattern { .. } => estimate_cost(statistics, &pattern, known),
-            // The filters are not yet where they are evaluated
-            _ => estimate_cost(
-                statistics,
-                &Optimizer::push_filters(pattern.clone(), Vec::new(), known),
-                known,
-            ),
-        };
+        let read = estimate_cost(statistics, &pattern, known);
         let mut access = ChildAccess {
             pattern,
             read,
+            size: size_of_pattern,
             rows: size_of_pattern * self.selectivity * self.matched(statistics, known),
         };
         if let Some((variable, constants)) = &self.constants {
@@ -1254,6 +1310,7 @@ impl JoinChild {
                         access.pattern = GraphPattern::lateral(values, inner);
                     }
                     access.read = read_by_constant;
+                    access.size = read_by_constant;
                 }
             } else {
                 access.rows = access.rows.min(access.read * 0.5);
@@ -1307,6 +1364,63 @@ struct JoinPlan {
     /// The count of the values of each of its variables
     values: HashMap<Variable, f64>,
     children: Vec<usize>,
+    order: Rc<JoinOrder>,
+}
+
+/// The order of the joins of a part
+#[derive(PartialEq)]
+enum JoinOrder {
+    Child(usize),
+    /// A child for each solution of a part
+    ForLoop(Rc<Self>, usize),
+    /// Two parts, each on its own
+    Hash(Rc<Self>, Rc<Self>),
+}
+
+impl JoinOrder {
+    /// The children, each after one with which it has a variable in common if there is one
+    fn children(&self) -> Vec<usize> {
+        match self {
+            Self::Child(child) => vec![*child],
+            Self::ForLoop(first, child) => {
+                let mut children = first.children();
+                children.push(*child);
+                children
+            }
+            Self::Hash(first, second) => {
+                let mut children = first.children();
+                children.extend(second.children());
+                children
+            }
+        }
+    }
+}
+
+/// The counts of the solutions of parts of the join, each from some of its solutions
+#[derive(Default)]
+struct JoinCounts {
+    /// The solutions of a part, by its children in order
+    rows: HashMap<Vec<usize>, f64>,
+    /// What a child on its own reads
+    whole: HashMap<usize, f64>,
+    /// What a child reads for one solution of a part
+    read: HashMap<(Vec<usize>, usize), f64>,
+    /// The orders whose parts were counted
+    orders: Vec<Rc<JoinOrder>>,
+    /// The plan of a child with several patterns for the solutions of a part
+    plans: HashMap<(Vec<usize>, usize), GraphPattern>,
+}
+
+/// The limit of the quads that are read for the counts of one part, for the cost of the best join
+fn quads(cost: f64) -> usize {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let quads = cost.clamp(20_000., 200_000.) as usize;
+    quads
+}
+
+fn sorted(mut children: Vec<usize>) -> Vec<usize> {
+    children.sort_unstable();
+    children
 }
 
 /// A join of two parts
@@ -1325,23 +1439,28 @@ enum JoinStepAlgorithm<'a> {
 }
 
 struct JoinPlanner<'a> {
-    statistics: &'a Statistics,
+    statistics: &'a Statistics<'a>,
     equalities: Vec<ComputedEquality<'a>>,
+    filters: &'a [Expression],
     children: &'a [JoinChild],
     input_types: &'a VariableTypes,
+    counts: RefCell<JoinCounts>,
 }
 
 impl<'a> JoinPlanner<'a> {
     fn child(&self, i: usize) -> JoinPlan {
         let child = &self.children[i];
         let access = child.access(self.statistics, self.input_types);
+        let counts = self.counts.borrow();
+        let rows = counts.rows.get(&vec![i]).copied().unwrap_or(access.rows);
         JoinPlan {
             pattern: access.pattern,
             types: child.types.clone(),
-            rows: access.rows,
-            cost: access.read,
-            values: child.values(self.statistics, self.input_types, access.rows),
+            rows,
+            cost: counts.whole.get(&i).copied().unwrap_or(access.read),
+            values: child.values(self.statistics, self.input_types, rows),
             children: vec![i],
+            order: Rc::new(JoinOrder::Child(i)),
         }
     }
 
@@ -1406,16 +1525,239 @@ impl<'a> JoinPlanner<'a> {
         components
     }
 
-    /// The join with the least cost of the children of one component
+    /// The join of the children of one component with the least cost by the counts of its parts.
+    ///
+    /// An estimate may be wrong for any dataset. So the parts of the best join by the estimates are
+    /// counted for some solutions, and the best join is looked for again with these counts in place
+    /// of their estimates, until each part of the best join is counted. Then the same is done for the
+    /// other joins, as long as this reads much less than the best join itself.
     fn plan(&self, members: &[usize]) -> JoinPlan {
+        /// The most joins that are counted
+        const JOINS: usize = 48;
+        /// The part of the cost of the best join that the counts of the other ones may have
+        const EXPLORED: f64 = 0.1;
+        /// The cost of the other ones that are counted, in the one of the best join
+        const OTHERS: f64 = 1_000.;
+
+        let mut plans = self.plans(members);
+        let Some(sampler) = self.statistics.sampler().filter(|_| {
+            members.len() > 1 && (self.statistics.input().is_some() || self.input_types.is_empty())
+        }) else {
+            return plans.swap_remove(0);
+        };
+        // A part that is evaluated for each solution before it is evaluated at least for these
+        let times = self.statistics.input().map_or(1., |input| float(input.len));
+        // The plans of the joins again after a count, about one step for each pair of children from
+        // each of them, are a part of what it costs
+        let planned = members.len().pow(3);
+        let mut explored = 0;
+        for _ in 0..JOINS {
+            let is_counted = |plan: &JoinPlan| self.counts.borrow().orders.contains(&plan.order);
+            let is_best_counted = is_counted(&plans[0]);
+            let allowed = plans[0].cost * times * EXPLORED;
+            if is_best_counted && float(explored + planned) >= allowed {
+                break;
+            }
+            let Some(next) = plans
+                .iter()
+                .find(|plan| !is_counted(plan) && plan.cost <= plans[0].cost * OTHERS)
+            else {
+                break;
+            };
+            let before = sampler.read();
+            self.count(&next.order, quads(allowed));
+            if is_best_counted {
+                explored += sampler.read() - before + planned;
+            }
+            self.counts.borrow_mut().orders.push(Rc::clone(&next.order));
+            plans = self.plans(members);
+        }
+        plans.swap_remove(0)
+    }
+
+    /// Counts the solutions of each part of a join. It is a few of these solutions and their count,
+    /// `None` without a solution among the ones that were looked for.
+    fn count(&self, order: &JoinOrder, limit: usize) -> Option<(SolutionSample, f64)> {
+        let sampler = self.statistics.sampler()?;
+        match order {
+            JoinOrder::Child(i) => {
+                let child = &self.children[*i];
+                let access = child.access(self.statistics, self.input_types);
+                // Without a variable that has a value before, it is the same for each of the solutions
+                let input = self.statistics.input().map(|input| {
+                    if child
+                        .variables
+                        .iter()
+                        .any(|v| has_value(self.input_types, v))
+                    {
+                        *input
+                    } else {
+                        SolutionSample { len: 1, ..*input }
+                    }
+                });
+                let found = sampler.solutions(
+                    input.as_ref(),
+                    &with_filters_pushed(&access.pattern, self.input_types),
+                    limit,
+                )?;
+                let solutions = found.sample;
+                let (size, read) = if found.is_whole {
+                    (found.mean, found.read)
+                } else {
+                    let size = access.size.max(found.mean);
+                    let read = access.read.max(found.read);
+                    if found.is_cut {
+                        (size, read)
+                    } else {
+                        // As much for each solution as for these ones
+                        (size, read.max(size * found.read / found.mean.max(1.)))
+                    }
+                };
+                self.counts.borrow_mut().whole.insert(*i, read);
+                self.keep(&[], vec![*i], &solutions, size)
+            }
+            JoinOrder::ForLoop(first, child) => {
+                let (solutions, rows) = self.count(first, limit)?;
+                self.count_next(&first.children(), &solutions, rows, *child, limit)
+            }
+            JoinOrder::Hash(first, second) => {
+                self.count(second, limit);
+                let (mut solutions, mut rows) = self.count(first, limit)?;
+                let mut children = first.children();
+                let mut waiting = second.children();
+                while !waiting.is_empty() {
+                    let types = self.types_of(&children);
+                    let next = waiting.iter().position(|i| {
+                        has_common_variables(&types, &self.children[*i].types, self.input_types)
+                    })?;
+                    let next = waiting.remove(next);
+                    (solutions, rows) =
+                        self.count_next(&children, &solutions, rows, next, limit)?;
+                    children.push(next);
+                }
+                Some((solutions, rows))
+            }
+        }
+    }
+
+    /// Counts the solutions of a child for some of the solutions of a part
+    fn count_next(
+        &self,
+        part: &[usize],
+        solutions: &SolutionSample,
+        rows: f64,
+        next: usize,
+        limit: usize,
+    ) -> Option<(SolutionSample, f64)> {
+        let sampler = self.statistics.sampler()?;
+        let child = &self.children[next];
+        let types = self.types_of(part);
+        let key = (sorted(part.to_vec()), next);
+        let planned = self.counts.borrow().plans.get(&key).cloned();
+        let pattern = if matches!(
+            child.pattern,
+            GraphPattern::QuadPattern { .. }
+                | GraphPattern::Path { .. }
+                | GraphPattern::Values { .. }
+        ) {
+            child.access(self.statistics, &types).pattern
+        } else if let Some(planned) = planned {
+            planned
+        } else {
+            let pattern = Optimizer::reorder_joins(
+                &self.statistics.with_input(*solutions),
+                child.pattern.clone(),
+                &types,
+            );
+            self.counts
+                .borrow_mut()
+                .plans
+                .insert(key.clone(), pattern.clone());
+            pattern
+        };
+        if !is_fit_for_for_loop_join(&pattern, self.input_types, &types) {
+            return None;
+        }
+        let of_one = 1. / float(solutions.len);
+        let found = sampler.solutions(
+            Some(solutions),
+            &with_filters_pushed(&pattern, &types),
+            limit,
+        )?;
+        let size = found.mean;
+        let read = found.read;
+        self.counts.borrow_mut().read.insert(key, read);
+        let found = found.sample;
+        let mut children = part.to_vec();
+        children.push(next);
+        if found.len == 0 {
+            // Less than one for all of them
+            self.insert_rows(children, rows * 0.5 * of_one);
+            return None;
+        }
+        self.keep(part, children, &found, rows * size)
+    }
+
+    /// Counts the solutions that the filters on the variables of `children` keep, without the ones
+    /// that are also on only the variables of `part`
+    fn keep(
+        &self,
+        part: &[usize],
+        children: Vec<usize>,
+        solutions: &SolutionSample,
+        size: f64,
+    ) -> Option<(SolutionSample, f64)> {
+        let sampler = self.statistics.sampler()?;
+        let (before, types) = (self.types_of(part), self.types_of(&children));
+        let mut kept = *solutions;
+        let mut others = 1.;
+        for filter in self.filters {
+            if !are_all_expression_variables_bound(filter, &types)
+                || !part.is_empty() && are_all_expression_variables_bound(filter, &before)
+            {
+                continue;
+            }
+            if has_exists(filter) {
+                others *= selectivity(filter);
+            } else {
+                kept = sampler.filtered(&kept, filter)?;
+            }
+        }
+        let rows = if solutions.len == 0 {
+            size
+        } else {
+            size * float(kept.len).max(0.5) / float(solutions.len) * others
+        };
+        self.insert_rows(children, rows);
+        (kept.len > 0).then(|| (sampler.few(&kept), rows))
+    }
+
+    /// Of several counts of one part it is the most: a term with very many solutions is in only some
+    /// of the samples
+    fn insert_rows(&self, children: Vec<usize>, rows: f64) {
+        let mut counts = self.counts.borrow_mut();
+        let known = counts.rows.entry(sorted(children)).or_insert(rows);
+        *known = known.max(rows);
+    }
+
+    fn types_of(&self, children: &[usize]) -> VariableTypes {
+        let mut types = self.input_types.clone();
+        for child in children {
+            types.intersect_with(self.children[*child].types.clone());
+        }
+        types
+    }
+
+    /// Joins of the children of one component, the one with the least cost first
+    fn plans(&self, members: &[usize]) -> Vec<JoinPlan> {
         /// The most children of a join for which its halves are tried
         const CHILDREN: usize = 32;
         /// The most splits in halves that are tried
         const SPLITS: usize = 4;
 
-        let mut best = self.plan_as_one(members);
-        if self.statistics.strategy() == JoinStrategy::Lookups || members.len() > CHILDREN {
-            return best;
+        let mut plans = self.plans_as_one(members);
+        if self.statistics.is_empty() || members.len() > CHILDREN {
+            return plans;
         }
         // Two halves with only one or two variables in common: each is joined on its own before
         let mut variables = Vec::<(&Variable, usize)>::new();
@@ -1462,7 +1804,7 @@ impl<'a> JoinPlanner<'a> {
         for halves in splits.into_iter().take(SPLITS) {
             let mut halves = halves
                 .iter()
-                .map(|half| self.plan_as_one(half))
+                .map(|half| self.plans_as_one(half).swap_remove(0))
                 .collect::<Vec<_>>();
             halves.sort_by(|a, b| b.rows.total_cmp(&a.rows));
             let mut plan = halves.pop().unwrap();
@@ -1473,16 +1815,15 @@ impl<'a> JoinPlanner<'a> {
                 };
                 plan = self.join(plan, half, &step);
             }
-            if plan.cost < best.cost {
-                best = plan;
-            }
+            plans.push(plan);
         }
-        best
+        plans.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        plans
     }
 
-    /// The join with the least cost of children, of always the two parts with the least cost or of
-    /// one child after the other from each of a few of the smallest children
-    fn plan_as_one(&self, members: &[usize]) -> JoinPlan {
+    /// Joins of children, of always the two parts with the least cost and of one child after the
+    /// other from each of a few of the smallest children, the one with the least cost first
+    fn plans_as_one(&self, members: &[usize]) -> Vec<JoinPlan> {
         /// The most children from which an order is tried
         const ENTRIES: usize = 16;
 
@@ -1493,13 +1834,13 @@ impl<'a> JoinPlanner<'a> {
         };
         let mut entries = members.to_vec();
         entries.sort_by(|a, b| size(a).total_cmp(&size(b)));
-        if self.statistics.strategy() == JoinStrategy::Lookups {
+        if self.statistics.is_empty() {
             let plan = self.one_after_the_other(entries[0], members);
             if plan.cost.is_finite() {
-                return plan;
+                return vec![plan];
             }
         }
-        [true, false]
+        let mut plans = [true, false]
             .into_iter()
             .map(|with_equalities| self.by_pairs(members, with_equalities))
             .chain(
@@ -1508,8 +1849,9 @@ impl<'a> JoinPlanner<'a> {
                     .take(ENTRIES)
                     .map(|entry| self.one_after_the_other(*entry, members)),
             )
-            .min_by(|a, b| a.cost.total_cmp(&b.cost))
-            .unwrap()
+            .collect::<Vec<_>>();
+        plans.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        plans
     }
 
     /// The join of the children `members`, one after the other from `entry`
@@ -1614,6 +1956,8 @@ impl<'a> JoinPlanner<'a> {
         const HASHED: f64 = 0.5;
         /// The part of the solutions with one value of an expression
         const EQUAL: f64 = 0.001;
+        /// The most pairs of values of the query
+        const VALUES: f64 = 1_000.;
 
         let keys = join_key_variables(&first.types, &second.types, self.input_types);
         let equality = self
@@ -1621,9 +1965,21 @@ impl<'a> JoinPlanner<'a> {
             .iter()
             .find_map(|equality| equality.between(&first.types, &second.types));
         if keys.is_empty() && equality.is_none() {
-            return None;
+            // Each of a few values of the query with each other one: a next part may have both
+            let is_values = |part: &JoinPlan| matches!(part.pattern, GraphPattern::Values { .. });
+            let rows = first.rows * second.rows;
+            return (is_values(first) && is_values(second) && rows <= VALUES).then_some(JoinStep {
+                cost: first.cost + second.cost + rows,
+                rows,
+                algorithm: JoinStepAlgorithm::Hash,
+            });
         }
         let kept = if equality.is_some() { EQUAL } else { 1. };
+        let counts = self.counts.borrow();
+        let counted = counts
+            .rows
+            .get(&sorted([&*first.children, &*second.children].concat()))
+            .copied();
         // The most values of a variable of the two parts are the parts of the solutions of the other
         let mut parts = keys
             .iter()
@@ -1646,12 +2002,17 @@ impl<'a> JoinPlanner<'a> {
         if let ([child], false) = (second.children.as_slice(), keys.is_empty()) {
             let access = self.children[*child].access(self.statistics, &first.types);
             if is_fit_for_for_loop_join(&access.pattern, self.input_types, &first.types) {
+                let read = counts
+                    .read
+                    .get(&(sorted(first.children.clone()), *child))
+                    .copied()
+                    .unwrap_or(access.read);
                 steps.push(JoinStep {
-                    cost: first.cost + first.rows * (1. + access.read),
-                    rows: first.rows * access.rows * kept,
+                    cost: first.cost + first.rows * (1. + read),
+                    rows: counted.unwrap_or(first.rows * access.rows * kept),
                     algorithm: JoinStepAlgorithm::ForLoop,
                 });
-                if self.statistics.strategy() == JoinStrategy::Lookups {
+                if self.statistics.is_empty() {
                     return steps.pop();
                 }
             }
@@ -1660,14 +2021,14 @@ impl<'a> JoinPlanner<'a> {
         if !keys.is_empty() {
             steps.push(JoinStep {
                 cost: read + joined,
-                rows: joined * kept,
+                rows: counted.unwrap_or(joined * kept),
                 algorithm: JoinStepAlgorithm::Hash,
             });
         }
         if let Some((a, b)) = equality {
             steps.push(JoinStep {
                 cost: read + HASHED * (first.rows + second.rows) + joined * kept,
-                rows: joined * kept,
+                rows: counted.unwrap_or(joined * kept),
                 algorithm: JoinStepAlgorithm::Equality(a, b),
             });
         }
@@ -1678,17 +2039,34 @@ impl<'a> JoinPlanner<'a> {
 
     fn join(&self, first: JoinPlan, second: JoinPlan, step: &JoinStep<'_>) -> JoinPlan {
         let mut keys = join_key_variables(&first.types, &second.types, self.input_types);
+        let order = Rc::new(match step.algorithm {
+            JoinStepAlgorithm::ForLoop => JoinOrder::ForLoop(first.order, second.children[0]),
+            JoinStepAlgorithm::Hash | JoinStepAlgorithm::Equality(..) => {
+                JoinOrder::Hash(first.order, second.order)
+            }
+        });
         let pattern = match step.algorithm {
             JoinStepAlgorithm::ForLoop => {
                 #[cfg(not(feature = "sep-0006"))]
                 unreachable!("a for loop join is a feature");
                 #[cfg(feature = "sep-0006")]
-                GraphPattern::lateral(
-                    first.pattern,
-                    self.children[second.children[0]]
-                        .access(self.statistics, &first.types)
-                        .pattern,
-                )
+                {
+                    let child = second.children[0];
+                    let planned = self
+                        .counts
+                        .borrow()
+                        .plans
+                        .get(&(sorted(first.children.clone()), child))
+                        .cloned();
+                    GraphPattern::lateral(
+                        first.pattern,
+                        planned.unwrap_or_else(|| {
+                            self.children[child]
+                                .access(self.statistics, &first.types)
+                                .pattern
+                        }),
+                    )
+                }
             }
             JoinStepAlgorithm::Hash => {
                 // The table is the one of the part with the least solutions
@@ -1746,6 +2124,7 @@ impl<'a> JoinPlanner<'a> {
             cost: step.cost,
             values,
             children,
+            order,
         }
     }
 }
@@ -1925,10 +2304,15 @@ fn join_key_variables(
 }
 
 fn estimate_graph_pattern_size(
-    statistics: &Statistics,
+    statistics: &Statistics<'_>,
     pattern: &GraphPattern,
     input_types: &VariableTypes,
 ) -> usize {
+    if let Some((rows, _)) = statistics.planned(pattern, input_types) {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let rows = rows.ceil() as usize;
+        return rows;
+    }
     match pattern {
         GraphPattern::Values {
             variables,
@@ -1967,7 +2351,6 @@ fn estimate_graph_pattern_size(
                 graph_name.is_some(),
             )) {
                 return known_size(
-                    statistics,
                     known,
                     start_bound && constant(subject).is_none(),
                     end_bound && constant(object).is_none(),
@@ -2075,7 +2458,7 @@ fn estimate_graph_pattern_size(
 }
 
 fn estimate_join_cost(
-    statistics: &Statistics,
+    statistics: &Statistics<'_>,
     left: &GraphPattern,
     right: &GraphPattern,
     algorithm: &JoinAlgorithm,
@@ -2091,7 +2474,7 @@ fn estimate_join_cost(
 }
 
 fn estimate_lateral_cost(
-    statistics: &Statistics,
+    statistics: &Statistics<'_>,
     left: &GraphPattern,
     left_types: &VariableTypes,
     right: &GraphPattern,
@@ -2102,7 +2485,7 @@ fn estimate_lateral_cost(
 }
 
 fn estimate_triple_pattern_size(
-    statistics: &Statistics,
+    statistics: &Statistics<'_>,
     constants: &QuadPatternConstants,
     subject_bound: bool,
     predicate_bound: bool,
@@ -2129,7 +2512,6 @@ fn estimate_triple_pattern_size(
         return size;
     };
     known_size(
-        statistics,
         known,
         subject_bound && constants.subject.is_none(),
         object_bound && constants.object.is_none(),
@@ -2141,21 +2523,15 @@ fn estimate_triple_pattern_size(
 ///
 /// A variable with a value takes one of the subjects or of the objects.
 fn known_size(
-    statistics: &Statistics,
     known: QuadPatternStatistics,
     subject_value: bool,
     object_value: bool,
     uncounted: usize,
 ) -> usize {
-    let (per_subject, per_object) = if statistics.strategy() == JoinStrategy::Careful {
-        (known.per_subject_of_quad, known.per_object_of_quad)
-    } else {
-        (known.per_subject, known.per_object)
-    };
     match (subject_value, object_value) {
         (false, false) => known.size.unwrap_or(uncounted),
-        (true, false) => per_subject,
-        (false, true) => per_object,
+        (true, false) => known.per_subject_of_quad,
+        (false, true) => known.per_object_of_quad,
         (true, true) => min(known.per_subject, known.per_object).min(1),
     }
 }
@@ -2209,7 +2585,7 @@ impl PathEnd {
 }
 
 fn estimate_path_size(
-    statistics: &Statistics,
+    statistics: &Statistics<'_>,
     start: &PathEnd,
     path: &PropertyPathExpression,
     end: &PathEnd,
