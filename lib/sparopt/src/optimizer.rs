@@ -1,21 +1,33 @@
 use crate::algebra::{
     Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm, OrderExpression,
 };
+use crate::statistics::{QuadPatternConstants, Statistics, constant};
 use crate::type_inference::{
     VariableType, VariableTypes, infer_expression_type, infer_graph_pattern_types,
 };
-use oxrdf::Variable;
 use oxrdf::vocab::rdf;
+use oxrdf::{NamedNode, Variable};
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{GroundTermPattern, NamedNodePattern};
 use std::cmp::{max, min};
 
 pub struct Optimizer;
 
+/// The least count of the quads of a pattern with more quads than were counted
+pub const COUNTED_QUADS: usize = 1_000;
+
 impl Optimizer {
     pub fn optimize_graph_pattern(pattern: GraphPattern) -> GraphPattern {
+        Self::optimize_graph_pattern_with(pattern, &Statistics::default())
+    }
+
+    /// Optimizes the pattern for a dataset by the statistics of its quad patterns
+    pub fn optimize_graph_pattern_with(
+        pattern: GraphPattern,
+        statistics: &Statistics,
+    ) -> GraphPattern {
         let pattern = Self::normalize_pattern(pattern, &VariableTypes::default());
-        let pattern = Self::reorder_joins(pattern, &VariableTypes::default());
+        let pattern = Self::reorder_joins(statistics, pattern, &VariableTypes::default());
         Self::push_filters(pattern, Vec::new(), &VariableTypes::default())
     }
 
@@ -499,7 +511,11 @@ impl Optimizer {
         }
     }
 
-    fn reorder_joins(pattern: GraphPattern, input_types: &VariableTypes) -> GraphPattern {
+    fn reorder_joins(
+        statistics: &Statistics,
+        pattern: GraphPattern,
+        input_types: &VariableTypes,
+    ) -> GraphPattern {
         match pattern {
             GraphPattern::QuadPattern { .. }
             | GraphPattern::Path { .. }
@@ -514,7 +530,7 @@ impl Optimizer {
                         todo.push(*right);
                         todo.push(*left);
                     } else {
-                        to_reorder.push(Self::reorder_joins(e, input_types));
+                        to_reorder.push(Self::reorder_joins(statistics, e, input_types));
                     }
                 }
 
@@ -533,7 +549,25 @@ impl Optimizer {
                     .enumerate()
                     .filter(|(_, v)| **v)
                     .map(|(i, _)| i)
-                    .min_by_key(|i| estimate_graph_pattern_size(&to_reorder[*i], input_types))
+                    .min_by_key(|i| {
+                        // The pattern of any quad never comes before an other child that shares a
+                        // variable with it: from each of its quads that child would be evaluated
+                        // again, with at least each of the solutions that it has on its own.
+                        (
+                            is_any_quad(&to_reorder[*i], input_types)
+                                && (0..to_reorder.len()).any(|j| {
+                                    j != *i
+                                        && not_yet_reordered_ids[j]
+                                        && !is_any_quad(&to_reorder[j], input_types)
+                                        && has_common_variables(
+                                            &to_reorder_types[*i],
+                                            &to_reorder_types[j],
+                                            input_types,
+                                        )
+                                }),
+                            estimate_graph_pattern_size(statistics, &to_reorder[*i], input_types),
+                        )
+                    })
                 {
                     not_yet_reordered_ids[next_entry_id] = false; // It's now done
                     let mut output = to_reorder[next_entry_id].clone();
@@ -557,6 +591,7 @@ impl Optimizer {
                                 )
                             {
                                 estimate_lateral_cost(
+                                    statistics,
                                     &output,
                                     &output_types,
                                     &to_reorder[*i],
@@ -564,6 +599,7 @@ impl Optimizer {
                                 )
                             } else {
                                 estimate_join_cost(
+                                    statistics,
                                     &output,
                                     &to_reorder[*i],
                                     &JoinAlgorithm::HashBuildLeftProbeRight {
@@ -625,8 +661,8 @@ impl Optimizer {
                             &infer_graph_pattern_types(&right, input_types.clone()),
                             input_types,
                         );
-                        if estimate_graph_pattern_size(&left, input_types)
-                            <= estimate_graph_pattern_size(&right, input_types)
+                        if estimate_graph_pattern_size(statistics, &left, input_types)
+                            <= estimate_graph_pattern_size(statistics, &right, input_types)
                         {
                             GraphPattern::join(
                                 left,
@@ -647,8 +683,8 @@ impl Optimizer {
             GraphPattern::Lateral { left, right } => {
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
                 GraphPattern::lateral(
-                    Self::reorder_joins(*left, input_types),
-                    Self::reorder_joins(*right, &left_types),
+                    Self::reorder_joins(statistics, *left, input_types),
+                    Self::reorder_joins(statistics, *right, &left_types),
                 )
             }
             GraphPattern::LeftJoin {
@@ -657,26 +693,43 @@ impl Optimizer {
                 expression,
                 ..
             } => {
-                let left = Self::reorder_joins(*left, input_types);
+                let left = Self::reorder_joins(statistics, *left, input_types);
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
+                let expression = {
+                    let mut types = left_types.clone();
+                    types.intersect_with(infer_graph_pattern_types(&right, input_types.clone()));
+                    Self::reorder_exists(statistics, expression, &types)
+                };
                 #[cfg(feature = "sep-0006")]
                 {
                     let initial_right_types =
                         infer_graph_pattern_types(&right, input_types.clone());
                     if has_common_variables(&left_types, &initial_right_types, input_types) {
-                        let lateral_cost = estimate_graph_pattern_size(&left, input_types)
-                            .saturating_mul(estimate_graph_pattern_size(&right, &left_types));
+                        let lateral_cost =
+                            estimate_graph_pattern_size(statistics, &left, input_types)
+                                .saturating_mul(estimate_graph_pattern_size(
+                                    statistics,
+                                    &right,
+                                    &left_types,
+                                ));
                         let keys =
                             join_key_variables(&left_types, &initial_right_types, input_types);
-                        let join_cost = estimate_graph_pattern_size(&left, input_types)
-                            .saturating_mul(estimate_graph_pattern_size(&right, input_types))
+                        let join_cost = estimate_graph_pattern_size(statistics, &left, input_types)
+                            .saturating_mul(estimate_graph_pattern_size(
+                                statistics,
+                                &right,
+                                input_types,
+                            ))
                             .saturating_div(
                                 1_000_usize.saturating_pow(keys.len().try_into().unwrap()),
                             );
 
-                        if lateral_cost <= join_cost.saturating_mul(100) {
+                        // The join reads each solution of the right side at least once
+                        let read_by_join =
+                            estimate_graph_pattern_size(statistics, &right, input_types);
+                        if lateral_cost <= join_cost.saturating_mul(100).max(read_by_join) {
                             let right_for_lateral =
-                                Self::reorder_joins((*right).clone(), &left_types);
+                                Self::reorder_joins(statistics, (*right).clone(), &left_types);
                             if is_fit_for_for_loop_join(
                                 &right_for_lateral,
                                 input_types,
@@ -697,7 +750,7 @@ impl Optimizer {
                         }
                     }
                 }
-                let right = Self::reorder_joins(*right, input_types);
+                let right = Self::reorder_joins(statistics, *right, input_types);
                 let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 GraphPattern::left_join(
                     left,
@@ -709,9 +762,9 @@ impl Optimizer {
                 )
             }
             GraphPattern::Minus { left, right, .. } => {
-                let left = Self::reorder_joins(*left, input_types);
+                let left = Self::reorder_joins(statistics, *left, input_types);
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
-                let right = Self::reorder_joins(*right, input_types);
+                let right = Self::reorder_joins(statistics, *right, input_types);
                 let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 GraphPattern::minus(
                     left,
@@ -725,36 +778,54 @@ impl Optimizer {
                 inner,
                 expression,
                 variable,
-            } => GraphPattern::extend(
-                Self::reorder_joins(*inner, input_types),
-                variable,
-                expression,
-            ),
+            } => {
+                let expression =
+                    Self::reorder_expression(statistics, expression, &inner, input_types);
+                GraphPattern::extend(
+                    Self::reorder_joins(statistics, *inner, input_types),
+                    variable,
+                    expression,
+                )
+            }
             GraphPattern::Filter { inner, expression } => {
-                GraphPattern::filter(Self::reorder_joins(*inner, input_types), expression)
+                let expression =
+                    Self::reorder_expression(statistics, expression, &inner, input_types);
+                GraphPattern::filter(
+                    Self::reorder_joins(statistics, *inner, input_types),
+                    expression,
+                )
             }
             GraphPattern::Union { inner } => GraphPattern::union_all(
                 inner
                     .into_iter()
-                    .map(|c| Self::reorder_joins(c, input_types)),
+                    .map(|c| Self::reorder_joins(statistics, c, input_types)),
             ),
             GraphPattern::Slice {
                 inner,
                 start,
                 length,
-            } => GraphPattern::slice(Self::reorder_joins(*inner, input_types), start, length),
+            } => GraphPattern::slice(
+                Self::reorder_joins(statistics, *inner, input_types),
+                start,
+                length,
+            ),
             GraphPattern::Distinct { inner } => {
-                GraphPattern::distinct(Self::reorder_joins(*inner, input_types))
+                GraphPattern::distinct(Self::reorder_joins(statistics, *inner, input_types))
             }
             GraphPattern::Reduced { inner } => {
-                GraphPattern::reduced(Self::reorder_joins(*inner, input_types))
+                GraphPattern::reduced(Self::reorder_joins(statistics, *inner, input_types))
             }
             GraphPattern::Project { inner, variables } => {
-                GraphPattern::project(Self::reorder_joins(*inner, input_types), variables)
+                // Only the values of the projected variables come into a projection
+                GraphPattern::project(
+                    Self::reorder_joins(statistics, *inner, &input_types.restricted_to(&variables)),
+                    variables,
+                )
             }
-            GraphPattern::OrderBy { inner, expression } => {
-                GraphPattern::order_by(Self::reorder_joins(*inner, input_types), expression)
-            }
+            GraphPattern::OrderBy { inner, expression } => GraphPattern::order_by(
+                Self::reorder_joins(statistics, *inner, input_types),
+                expression,
+            ),
             GraphPattern::Service { .. } => {
                 // We don't do join reordering inside of SERVICE calls, we don't know about cardinalities
                 pattern
@@ -764,11 +835,87 @@ impl Optimizer {
                 variables,
                 aggregates,
             } => GraphPattern::group(
-                Self::reorder_joins(*inner, input_types),
+                Self::reorder_joins(statistics, *inner, input_types),
                 variables,
                 aggregates,
             ),
         }
+    }
+
+    /// Reorders the joins of the `EXISTS` patterns of an expression on the solutions of `inner`.
+    fn reorder_expression(
+        statistics: &Statistics,
+        expression: Expression,
+        inner: &GraphPattern,
+        input_types: &VariableTypes,
+    ) -> Expression {
+        Self::reorder_exists(
+            statistics,
+            expression,
+            &infer_graph_pattern_types(inner, input_types.clone()),
+        )
+    }
+
+    /// Reorders the joins of the `EXISTS` patterns of an expression: each of them is evaluated for
+    /// a solution with the variables of `types`, like the right side of a for loop join.
+    fn reorder_exists(
+        statistics: &Statistics,
+        expression: Expression,
+        types: &VariableTypes,
+    ) -> Expression {
+        let one =
+            |inner: Box<Expression>| Box::new(Self::reorder_exists(statistics, *inner, types));
+        let all = |inner: Vec<Expression>| {
+            inner
+                .into_iter()
+                .map(|e| Self::reorder_exists(statistics, e, types))
+                .collect()
+        };
+        match expression {
+            Expression::NamedNode(_)
+            | Expression::Literal(_)
+            | Expression::Variable(_)
+            | Expression::Bound(_) => expression,
+            Expression::Exists(inner) => {
+                Expression::Exists(Box::new(Self::reorder_joins(statistics, *inner, types)))
+            }
+            Expression::Or(inner) => Expression::Or(all(inner)),
+            Expression::And(inner) => Expression::And(all(inner)),
+            Expression::Coalesce(inner) => Expression::Coalesce(all(inner)),
+            Expression::FunctionCall(name, inner) => Expression::FunctionCall(name, all(inner)),
+            Expression::Equal(a, b) => Expression::Equal(one(a), one(b)),
+            Expression::SameTerm(a, b) => Expression::SameTerm(one(a), one(b)),
+            Expression::Greater(a, b) => Expression::Greater(one(a), one(b)),
+            Expression::GreaterOrEqual(a, b) => Expression::GreaterOrEqual(one(a), one(b)),
+            Expression::Less(a, b) => Expression::Less(one(a), one(b)),
+            Expression::LessOrEqual(a, b) => Expression::LessOrEqual(one(a), one(b)),
+            Expression::Add(a, b) => Expression::Add(one(a), one(b)),
+            Expression::Subtract(a, b) => Expression::Subtract(one(a), one(b)),
+            Expression::Multiply(a, b) => Expression::Multiply(one(a), one(b)),
+            Expression::Divide(a, b) => Expression::Divide(one(a), one(b)),
+            Expression::UnaryPlus(e) => Expression::UnaryPlus(one(e)),
+            Expression::UnaryMinus(e) => Expression::UnaryMinus(one(e)),
+            Expression::Not(e) => Expression::Not(one(e)),
+            Expression::If(a, b, c) => Expression::If(one(a), one(b), one(c)),
+        }
+    }
+}
+
+/// Whether the pattern matches each quad: a quad pattern without a bound term, also under a filter.
+fn is_any_quad(pattern: &GraphPattern, input_types: &VariableTypes) -> bool {
+    match pattern {
+        GraphPattern::QuadPattern {
+            subject,
+            predicate,
+            object,
+            ..
+        } => {
+            !is_term_pattern_bound(subject, input_types)
+                && !is_named_node_pattern_bound(predicate, input_types)
+                && !is_term_pattern_bound(object, input_types)
+        }
+        GraphPattern::Filter { inner, .. } => is_any_quad(inner, input_types),
+        _ => false,
     }
 }
 
@@ -938,37 +1085,52 @@ fn join_key_variables(
         .collect()
 }
 
-fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTypes) -> usize {
+fn estimate_graph_pattern_size(
+    statistics: &Statistics,
+    pattern: &GraphPattern,
+    input_types: &VariableTypes,
+) -> usize {
     match pattern {
         GraphPattern::Values { bindings, .. } => bindings.len(),
         GraphPattern::QuadPattern {
             subject,
             predicate,
             object,
-            ..
-        } => {
-            let mut size = estimate_triple_pattern_size(
-                is_term_pattern_bound(subject, input_types),
-                is_named_node_pattern_bound(predicate, input_types),
-                is_term_pattern_bound(object, input_types),
-            );
-            if let NamedNodePattern::NamedNode(predicate) = predicate {
-                if *predicate == rdf::TYPE {
-                    size = size.saturating_add(1);
-                }
-            }
-            size
-        }
+            graph_name,
+        } => estimate_triple_pattern_size(
+            statistics,
+            &QuadPatternConstants::new(subject, predicate, object, graph_name.is_some()),
+            is_term_pattern_bound(subject, input_types),
+            is_named_node_pattern_bound(predicate, input_types),
+            is_term_pattern_bound(object, input_types),
+        ),
         GraphPattern::Path {
             subject,
             path,
             object,
-            ..
-        } => estimate_path_size(
-            is_term_pattern_bound(subject, input_types),
-            path,
-            is_term_pattern_bound(object, input_types),
-        ),
+            graph_name,
+        } => {
+            let no_statistics = Statistics::default();
+            estimate_path_size(
+                // The length of a path without an end has no statistics: each of its steps is then an
+                // estimate too, to compare only paths of one scale
+                if has_closure(path) {
+                    &no_statistics
+                } else {
+                    statistics
+                },
+                &PathEnd {
+                    constant: constant(subject),
+                    bound: is_term_pattern_bound(subject, input_types),
+                },
+                path,
+                &PathEnd {
+                    constant: constant(object),
+                    bound: is_term_pattern_bound(object, input_types),
+                },
+                graph_name.is_some(),
+            )
+        }
         GraphPattern::Graph { graph_name } => {
             if is_named_node_pattern_bound(graph_name, input_types) {
                 100
@@ -980,7 +1142,7 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
             left,
             right,
             algorithm,
-        } => estimate_join_cost(left, right, algorithm, input_types),
+        } => estimate_join_cost(statistics, left, right, algorithm, input_types),
         GraphPattern::LeftJoin {
             left,
             right,
@@ -988,11 +1150,12 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
             ..
         } => match algorithm {
             LeftJoinAlgorithm::HashBuildRightProbeLeft { keys } => {
-                let left_size = estimate_graph_pattern_size(left, input_types);
+                let left_size = estimate_graph_pattern_size(statistics, left, input_types);
                 max(
                     left_size,
                     left_size
                         .saturating_mul(estimate_graph_pattern_size(
+                            statistics,
                             right,
                             &infer_graph_pattern_types(right, input_types.clone()),
                         ))
@@ -1002,6 +1165,7 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
         },
         #[cfg(feature = "sep-0006")]
         GraphPattern::Lateral { left, right } => estimate_lateral_cost(
+            statistics,
             left,
             &infer_graph_pattern_types(left, input_types.clone()),
             right,
@@ -1009,9 +1173,11 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
         ),
         GraphPattern::Union { inner } => inner
             .iter()
-            .map(|inner| estimate_graph_pattern_size(inner, input_types))
+            .map(|inner| estimate_graph_pattern_size(statistics, inner, input_types))
             .fold(0, usize::saturating_add),
-        GraphPattern::Minus { left, .. } => estimate_graph_pattern_size(left, input_types),
+        GraphPattern::Minus { left, .. } => {
+            estimate_graph_pattern_size(statistics, left, input_types)
+        }
         GraphPattern::Filter { inner, .. }
         | GraphPattern::Extend { inner, .. }
         | GraphPattern::OrderBy { inner, .. }
@@ -1019,13 +1185,16 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
         | GraphPattern::Distinct { inner, .. }
         | GraphPattern::Reduced { inner, .. }
         | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => estimate_graph_pattern_size(inner, input_types),
+        | GraphPattern::Service { inner, .. } => {
+            estimate_graph_pattern_size(statistics, inner, input_types)
+        }
         GraphPattern::Slice {
             inner,
             start,
             length,
         } => {
-            let inner = estimate_graph_pattern_size(inner, input_types).saturating_sub(*start);
+            let inner =
+                estimate_graph_pattern_size(statistics, inner, input_types).saturating_sub(*start);
             if let Some(length) = length {
                 min(inner, *length)
             } else {
@@ -1036,6 +1205,7 @@ fn estimate_graph_pattern_size(pattern: &GraphPattern, input_types: &VariableTyp
 }
 
 fn estimate_join_cost(
+    statistics: &Statistics,
     left: &GraphPattern,
     right: &GraphPattern,
     algorithm: &JoinAlgorithm,
@@ -1043,29 +1213,32 @@ fn estimate_join_cost(
 ) -> usize {
     match algorithm {
         JoinAlgorithm::HashBuildLeftProbeRight { keys } => {
-            estimate_graph_pattern_size(left, input_types)
-                .saturating_mul(estimate_graph_pattern_size(right, input_types))
+            estimate_graph_pattern_size(statistics, left, input_types)
+                .saturating_mul(estimate_graph_pattern_size(statistics, right, input_types))
                 .saturating_div(1_000_usize.saturating_pow(keys.len().try_into().unwrap()))
         }
     }
 }
 
 fn estimate_lateral_cost(
+    statistics: &Statistics,
     left: &GraphPattern,
     left_types: &VariableTypes,
     right: &GraphPattern,
     input_types: &VariableTypes,
 ) -> usize {
-    estimate_graph_pattern_size(left, input_types)
-        .saturating_mul(estimate_graph_pattern_size(right, left_types))
+    estimate_graph_pattern_size(statistics, left, input_types)
+        .saturating_mul(estimate_graph_pattern_size(statistics, right, left_types))
 }
 
 fn estimate_triple_pattern_size(
+    statistics: &Statistics,
+    constants: &QuadPatternConstants,
     subject_bound: bool,
     predicate_bound: bool,
     object_bound: bool,
 ) -> usize {
-    match (subject_bound, predicate_bound, object_bound) {
+    let mut size: usize = match (subject_bound, predicate_bound, object_bound) {
         (true, true, true) => 1,
         (true, true, false) => 10,
         (true, false, true) => 2,
@@ -1074,54 +1247,135 @@ fn estimate_triple_pattern_size(
         (false, false, false) => 1_000_000_000,
         (false, true, false) => 1_000_000,
         (false, false, true) => 10_000,
+    };
+    if constants
+        .predicate
+        .as_ref()
+        .is_some_and(|predicate| *predicate == rdf::TYPE)
+    {
+        size = size.saturating_add(1);
+    }
+    let Some(known) = statistics.get(constants) else {
+        return size;
+    };
+    // A variable with a value takes one of the subjects or of the objects
+    let subject_value = subject_bound && constants.subject.is_none();
+    let object_value = object_bound && constants.object.is_none();
+    match (subject_value, object_value) {
+        (false, false) => known.size.unwrap_or(size.max(COUNTED_QUADS)),
+        (true, false) => known.per_subject,
+        (false, true) => known.per_object,
+        (true, true) => min(known.per_subject, known.per_object).min(1),
     }
 }
 
-fn estimate_path_size(start_bound: bool, path: &PropertyPathExpression, end_bound: bool) -> usize {
+/// Whether a property path has a part of any length
+fn has_closure(path: &PropertyPathExpression) -> bool {
     match path {
-        PropertyPathExpression::NamedNode(_) => {
-            estimate_triple_pattern_size(start_bound, true, end_bound)
+        PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => {
+            false
         }
-        PropertyPathExpression::Reverse(p) => estimate_path_size(end_bound, p, start_bound),
+        PropertyPathExpression::ZeroOrMore(_) | PropertyPathExpression::OneOrMore(_) => true,
+        PropertyPathExpression::Reverse(p) | PropertyPathExpression::ZeroOrOne(p) => has_closure(p),
+        PropertyPathExpression::Sequence(a, b) | PropertyPathExpression::Alternative(a, b) => {
+            has_closure(a) || has_closure(b)
+        }
+    }
+}
+
+/// An end of a property path: its constant, and whether it has a value
+struct PathEnd {
+    constant: Option<GroundTermPattern>,
+    bound: bool,
+}
+
+impl PathEnd {
+    /// The end between two parts of a path
+    fn between(bound: bool) -> Self {
+        Self {
+            constant: None,
+            bound,
+        }
+    }
+}
+
+fn estimate_path_size(
+    statistics: &Statistics,
+    start: &PathEnd,
+    path: &PropertyPathExpression,
+    end: &PathEnd,
+    named_graph: bool,
+) -> usize {
+    let step = |predicate: Option<&NamedNode>| {
+        estimate_triple_pattern_size(
+            statistics,
+            &QuadPatternConstants {
+                subject: start.constant.clone(),
+                predicate: predicate.cloned(),
+                object: end.constant.clone(),
+                named_graph,
+            },
+            start.bound,
+            predicate.is_some(),
+            end.bound,
+        )
+    };
+    match path {
+        PropertyPathExpression::NamedNode(predicate) => step(Some(predicate)),
+        PropertyPathExpression::Reverse(p) => {
+            estimate_path_size(statistics, end, p, start, named_graph)
+        }
         PropertyPathExpression::Sequence(a, b) => {
             // We do a for loop join in the best direction
             min(
-                estimate_path_size(start_bound, a, false)
-                    .saturating_mul(estimate_path_size(true, b, end_bound)),
-                estimate_path_size(start_bound, a, true)
-                    .saturating_mul(estimate_path_size(false, b, end_bound)),
+                estimate_path_size(statistics, start, a, &PathEnd::between(false), named_graph)
+                    .saturating_mul(estimate_path_size(
+                        statistics,
+                        &PathEnd::between(true),
+                        b,
+                        end,
+                        named_graph,
+                    )),
+                estimate_path_size(statistics, &PathEnd::between(false), b, end, named_graph)
+                    .saturating_mul(estimate_path_size(
+                        statistics,
+                        start,
+                        a,
+                        &PathEnd::between(true),
+                        named_graph,
+                    )),
             )
         }
-        PropertyPathExpression::Alternative(a, b) => estimate_path_size(start_bound, a, end_bound)
-            .saturating_add(estimate_path_size(start_bound, b, end_bound)),
+        PropertyPathExpression::Alternative(a, b) => {
+            estimate_path_size(statistics, start, a, end, named_graph)
+                .saturating_add(estimate_path_size(statistics, start, b, end, named_graph))
+        }
         PropertyPathExpression::ZeroOrMore(p) => {
-            if start_bound && end_bound {
+            if start.bound && end.bound {
                 1
-            } else if start_bound || end_bound {
-                estimate_path_size(start_bound, p, end_bound).saturating_mul(1000)
+            } else if start.bound || end.bound {
+                estimate_path_size(statistics, start, p, end, named_graph).saturating_mul(1000)
             } else {
                 1_000_000_000
             }
         }
         PropertyPathExpression::OneOrMore(p) => {
-            if start_bound && end_bound {
+            if start.bound && end.bound {
                 1
             } else {
-                estimate_path_size(start_bound, p, end_bound).saturating_mul(1000)
+                estimate_path_size(statistics, start, p, end, named_graph).saturating_mul(1000)
             }
         }
         PropertyPathExpression::ZeroOrOne(p) => {
-            if start_bound && end_bound {
+            if start.bound && end.bound {
                 1
-            } else if start_bound || end_bound {
-                estimate_path_size(start_bound, p, end_bound)
+            } else if start.bound || end.bound {
+                estimate_path_size(statistics, start, p, end, named_graph)
             } else {
                 1_000_000_000
             }
         }
-        PropertyPathExpression::NegatedPropertySet(_) => {
-            estimate_triple_pattern_size(start_bound, false, end_bound)
-        }
+        PropertyPathExpression::NegatedPropertySet(_) => step(None),
     }
 }
 

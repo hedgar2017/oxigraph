@@ -65,6 +65,43 @@ pub enum Expression {
 }
 
 impl Expression {
+    /// Calls `callback` with the pattern of each `EXISTS` of the expression outside an other one
+    pub(crate) fn visit_exists(&self, callback: &mut dyn FnMut(&GraphPattern)) {
+        match self {
+            Self::NamedNode(_) | Self::Literal(_) | Self::Variable(_) | Self::Bound(_) => (),
+            Self::Exists(inner) => callback(inner),
+            Self::Or(inner)
+            | Self::And(inner)
+            | Self::Coalesce(inner)
+            | Self::FunctionCall(_, inner) => {
+                for inner in inner {
+                    inner.visit_exists(callback);
+                }
+            }
+            Self::Equal(a, b)
+            | Self::SameTerm(a, b)
+            | Self::Greater(a, b)
+            | Self::GreaterOrEqual(a, b)
+            | Self::Less(a, b)
+            | Self::LessOrEqual(a, b)
+            | Self::Add(a, b)
+            | Self::Subtract(a, b)
+            | Self::Multiply(a, b)
+            | Self::Divide(a, b) => {
+                a.visit_exists(callback);
+                b.visit_exists(callback);
+            }
+            Self::UnaryPlus(inner) | Self::UnaryMinus(inner) | Self::Not(inner) => {
+                inner.visit_exists(callback);
+            }
+            Self::If(a, b, c) => {
+                a.visit_exists(callback);
+                b.visit_exists(callback);
+                c.visit_exists(callback);
+            }
+        }
+    }
+
     pub fn or_all(args: impl IntoIterator<Item = Self>) -> Self {
         let args = args.into_iter();
         let mut all = Vec::with_capacity(args.size_hint().0);

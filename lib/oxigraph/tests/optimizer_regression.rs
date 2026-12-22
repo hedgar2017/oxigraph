@@ -20,7 +20,7 @@
 #![expect(clippy::panic, clippy::panic_in_result_fn)]
 
 use oxigraph::model::vocab::rdf;
-use oxigraph::model::{Literal, NamedNode, NamedNodeRef, QuadRef};
+use oxigraph::model::{Literal, NamedNode, NamedNodeRef, QuadRef, Term};
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
 use oxigraph::store::Store;
 use serde_json::Value;
@@ -181,4 +181,113 @@ fn find_label<'a>(node: &'a Value, needle: &str) -> Option<&'a Value> {
         .and_then(Value::as_array)?
         .iter()
         .find_map(|c| find_label(c, needle))
+}
+
+/// A store with `count` trips, each at a date of its own and at a place of its own, and with the
+/// place of each trip but the last one of a class under a chain of classes.
+fn trips(count: usize) -> Result<Store, Box<dyn std::error::Error>> {
+    let store = Store::new()?;
+    let node = |name: String| NamedNode::new(format!("http://example.org/{name}"));
+    let mut insert = |subject: &NamedNode, predicate: NamedNodeRef<'_>, object: Term| {
+        store.insert(QuadRef::new(
+            subject,
+            predicate,
+            &object,
+            oxigraph::model::GraphNameRef::DefaultGraph,
+        ))
+    };
+    let property = |name: &str| node(name.to_owned());
+    let sub_class_of = NamedNode::new("http://www.w3.org/2000/01/rdf-schema#subClassOf")?;
+    for class in 0..3 {
+        insert(
+            &node(format!("Class{class}"))?,
+            sub_class_of.as_ref(),
+            node(format!("Class{}", class + 1))?.into(),
+        )?;
+    }
+    for i in 0..count {
+        let (trip, date, place) = (
+            node(format!("trip{i}"))?,
+            node(format!("date{i}"))?,
+            node(format!("place{i}"))?,
+        );
+        insert(&trip, rdf::TYPE, property("Trip")?.into())?;
+        insert(
+            &trip,
+            property("label")?.as_ref(),
+            Literal::from(format!("trip {i}")).into(),
+        )?;
+        insert(&trip, property("start")?.as_ref(), date.clone().into())?;
+        insert(&trip, property("place")?.as_ref(), place.clone().into())?;
+        insert(
+            &date,
+            property("day")?.as_ref(),
+            Literal::from(i as i64).into(),
+        )?;
+        insert(
+            &date,
+            property("hour")?.as_ref(),
+            Literal::from((i % 24) as i64).into(),
+        )?;
+        let class = if i + 1 < count { "Class0" } else { "Other" };
+        insert(&place, rdf::TYPE, property(class)?.into())?;
+    }
+    Ok(store)
+}
+
+/// The count of the solutions of a query, and the greatest count of the quads of a quad pattern in
+/// its evaluation.
+fn work(store: &Store, query: &str) -> Result<(usize, u64), Box<dyn std::error::Error>> {
+    let (results, explanation) = SparqlEvaluator::new()
+        .with_prefix("", "http://example.org/")?
+        .with_prefix("rdfs", "http://www.w3.org/2000/01/rdf-schema#")?
+        .parse_query(query)?
+        .on_store(store)
+        .compute_statistics()
+        .explain();
+    let QueryResults::Solutions(solutions) = results? else {
+        panic!("expected solutions");
+    };
+    let count = solutions.collect::<Result<Vec<_>, _>>()?.len();
+    let mut json = Vec::new();
+    explanation.write_in_json(&mut json)?;
+    let json: Value = serde_json::from_slice(&json)?;
+    Ok((count, max_quad_pattern_exec_count(&json["plan"])))
+}
+
+const TRIPS: usize = 300;
+
+#[test]
+fn a_pattern_of_any_quad_is_after_a_selective_one() -> Result<(), Box<dyn std::error::Error>> {
+    let (count, work) = work(
+        &trips(TRIPS)?,
+        "SELECT * WHERE { ?s ?p ?o . { ?s :label ?l } UNION { ?s a ?t . ?t :label ?l } FILTER(CONTAINS(?l, 'trip 7')) }",
+    )?;
+    // The four statements of trip 7 and of each of trips 70 to 79
+    assert_eq!(count, 11 * 4);
+    assert!(work <= 3 * TRIPS as u64, "{work} quads");
+    Ok(())
+}
+
+#[test]
+fn the_joins_of_exists_take_the_values_of_the_solution() -> Result<(), Box<dyn std::error::Error>> {
+    let (count, work) = work(
+        &trips(TRIPS)?,
+        "SELECT * WHERE { ?s a :Trip FILTER NOT EXISTS { ?s :place ?f . ?f a ?t . ?t rdfs:subClassOf* :Class3 } }",
+    )?;
+    assert_eq!(count, 1);
+    assert!(work <= 3 * TRIPS as u64, "{work} quads");
+    Ok(())
+}
+
+#[test]
+fn an_optional_pattern_is_before_a_pattern_of_more_solutions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (count, work) = work(
+        &trips(TRIPS)?,
+        "SELECT * WHERE { ?s :start ?d . ?d :day 7 ; :hour ?h OPTIONAL { ?s :place ?f } ?s :label ?l }",
+    )?;
+    assert_eq!(count, 1);
+    assert!(work <= 3, "{work} quads");
+    Ok(())
 }

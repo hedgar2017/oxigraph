@@ -28,8 +28,9 @@ use sparopt::algebra::{
     AggregateExpression, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
     MinusAlgorithm, OrderExpression,
 };
+use sparopt::{COUNTED_QUADS, QuadPatternStatistics, Statistics};
 use std::cell::Cell;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, max};
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::iter::{Peekable, empty, once};
@@ -445,6 +446,75 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             run_stats,
             explain,
         })
+    }
+
+    /// The statistics of the quad patterns of a pattern in the dataset, each from at most
+    /// [`COUNTED_QUADS`] of its quads and from the quads of a few of their subjects.
+    ///
+    /// A quad pattern with an error of the dataset has none: the evaluation gives the error.
+    pub fn statistics(&self, pattern: &GraphPattern) -> Statistics {
+        const SUBJECTS: usize = 16;
+        let mut statistics = Statistics::default();
+        for constants in Statistics::patterns_of(pattern) {
+            let term = |term: &Option<GroundTermPattern>| match term {
+                None => Some(None),
+                Some(GroundTermPattern::NamedNode(term)) => {
+                    self.encode_term(term.clone()).ok().map(Some)
+                }
+                Some(GroundTermPattern::Literal(term)) => {
+                    self.encode_term(term.clone()).ok().map(Some)
+                }
+                Some(_) => None,
+            };
+            let predicate = match &constants.predicate {
+                None => Some(None),
+                Some(predicate) => self.encode_term(predicate.clone()).ok().map(Some),
+            };
+            let (Some(subject), Some(predicate), Some(object)) =
+                (term(&constants.subject), predicate, term(&constants.object))
+            else {
+                continue;
+            };
+            let quads = |subject: Option<&D::InternalTerm>| {
+                self.dataset.internal_quads_for_pattern(
+                    subject,
+                    predicate.as_ref(),
+                    object.as_ref(),
+                    (!constants.named_graph).then_some(None),
+                )
+            };
+            let Ok(sample) = quads(subject.as_ref())
+                .take(COUNTED_QUADS)
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                continue;
+            };
+            let subjects = sample.iter().map(|q| &q.subject).collect::<FxHashSet<_>>();
+            let objects = sample.iter().map(|q| &q.object).collect::<FxHashSet<_>>();
+            let mean = |quads: usize, terms: usize| quads.div_ceil(max(terms, 1));
+            let whole = sample.len() < COUNTED_QUADS;
+            let per_subject = if whole || subject.is_some() {
+                mean(sample.len(), subjects.len())
+            } else {
+                // The quads of one subject may be apart in the sample
+                let step = max(subjects.len() / SUBJECTS, 1);
+                let some = subjects.iter().step_by(step).take(SUBJECTS);
+                let count = some
+                    .clone()
+                    .map(|subject| quads(Some(subject)).take(COUNTED_QUADS).count())
+                    .sum::<usize>();
+                mean(count, some.count())
+            };
+            statistics.insert(
+                constants,
+                QuadPatternStatistics {
+                    size: whole.then_some(sample.len()),
+                    per_subject,
+                    per_object: mean(sample.len(), objects.len()),
+                },
+            );
+        }
+        statistics
     }
 
     pub fn evaluate_select(

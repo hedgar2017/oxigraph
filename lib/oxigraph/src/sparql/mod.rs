@@ -495,7 +495,7 @@ impl Default for SparqlEvaluator {
             #[cfg(feature = "http-client")]
             with_http_default_service_handler: true,
             parser: SparqlParser::new(),
-            inner: QueryEvaluator::new(),
+            inner: QueryEvaluator::new().with_dataset_statistics(),
         }
     }
 }
