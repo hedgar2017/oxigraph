@@ -79,6 +79,18 @@ pub enum ExpressionEvaluationError<C> {
     },
 }
 
+/// An `EXISTS` costs the most: it is only for the solutions that the other expressions do not decide
+fn with_exists_last(expressions: &[Expression]) -> impl Iterator<Item = &Expression> {
+    expressions
+        .iter()
+        .filter(|expression| !expression.has_exists())
+        .chain(
+            expressions
+                .iter()
+                .filter(|expression| expression.has_exists()),
+        )
+}
+
 pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
     expression: &Expression,
     context: &mut C,
@@ -109,8 +121,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
             Rc::new(move |tuple| Some(exists(tuple).into()))
         }
         Expression::Or(children) => {
-            let children = children
-                .iter()
+            let children = with_exists_last(children)
                 .map(|i| build_expression_evaluator(i, context))
                 .collect::<Result<Vec<_>, _>>()?;
             Rc::new(move |tuple| {
@@ -126,8 +137,7 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
             })
         }
         Expression::And(children) => {
-            let children = children
-                .iter()
+            let children = with_exists_last(children)
                 .map(|i| build_expression_evaluator(i, context))
                 .collect::<Result<Vec<_>, _>>()?;
             Rc::new(move |tuple| {
@@ -2388,6 +2398,31 @@ fn substring(source_string: &str, start: i64, length: Option<i64>) -> Option<&st
     Some(start_position.map_or("", |start_position| &source_string[start_position..]))
 }
 
+/// The key of a value in a join by an equality: two equal values have the same key, and the filter of
+/// the equality is still evaluated on each solution of the join.
+fn equality_key(term: ExpressionTerm) -> ExpressionTerm {
+    let number = match term {
+        ExpressionTerm::NamedNode(_)
+        | ExpressionTerm::BlankNode(_)
+        | ExpressionTerm::StringLiteral(_)
+        | ExpressionTerm::LangStringLiteral { .. } => return term,
+        ExpressionTerm::IntegerLiteral(number) => Double::from(number),
+        ExpressionTerm::DecimalLiteral(number) => Double::from(number),
+        ExpressionTerm::FloatLiteral(number) => Double::from(number),
+        ExpressionTerm::DoubleLiteral(number) => number,
+        // One key for the values of each other datatype
+        _ => return ExpressionTerm::BooleanLiteral(true.into()),
+    };
+    // Two equal numbers may still differ in a conversion: a float has less digits than a decimal
+    ExpressionTerm::FloatLiteral(Float::from(f32_of(f64::from(number))))
+}
+
+#[expect(clippy::cast_possible_truncation)]
+fn f32_of(number: f64) -> f32 {
+    // Minus zero is equal to zero
+    if number == 0. { 0. } else { number as f32 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2417,29 +2452,4 @@ mod tests {
             "{buffer} is not a valid UUID"
         );
     }
-}
-
-/// The key of a value in a join by an equality: two equal values have the same key, and the filter of
-/// the equality is still evaluated on each solution of the join.
-fn equality_key(term: ExpressionTerm) -> ExpressionTerm {
-    let number = match term {
-        ExpressionTerm::NamedNode(_)
-        | ExpressionTerm::BlankNode(_)
-        | ExpressionTerm::StringLiteral(_)
-        | ExpressionTerm::LangStringLiteral { .. } => return term,
-        ExpressionTerm::IntegerLiteral(number) => Double::from(number),
-        ExpressionTerm::DecimalLiteral(number) => Double::from(number),
-        ExpressionTerm::FloatLiteral(number) => Double::from(number),
-        ExpressionTerm::DoubleLiteral(number) => number,
-        // One key for the values of each other datatype
-        _ => return ExpressionTerm::BooleanLiteral(true.into()),
-    };
-    // Two equal numbers may still differ in a conversion: a float has less digits than a decimal
-    ExpressionTerm::FloatLiteral(Float::from(f32_of(f64::from(number))))
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn f32_of(number: f64) -> f32 {
-    // Minus zero is equal to zero
-    if number == 0. { 0. } else { number as f32 }
 }

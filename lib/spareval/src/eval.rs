@@ -34,6 +34,7 @@ use sparopt::{
 };
 use std::cell::{Cell, RefCell};
 use std::cmp::{Ordering, max};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::iter::{Peekable, empty, once};
@@ -2526,6 +2527,9 @@ impl<'a, D: QueryableDataset<'a>> Clone for SimpleEvaluator<'a, D> {
     }
 }
 
+/// The most answers of one `EXISTS` that are kept
+const EXISTS_CAPACITY: usize = 300_000;
+
 struct ExpressionContext<'a, E> {
     evaluator: &'a E,
     encoded_variables: &'a mut Vec<Variable>,
@@ -2564,7 +2568,39 @@ impl<'a, D: QueryableDataset<'a>> ExpressionEvaluatorContext<'a>
             .graph_pattern_evaluator(plan, self.encoded_variables);
         self.stat_children.push(stats);
         let eval = eval?;
-        Ok(move |tuple: &InternalTuple<D::InternalTerm>| eval(tuple.clone()).next().is_some())
+        let mut inputs = HashSet::new();
+        // It is the same for each solution with the same values of the variables of the pattern
+        let known = plan.collect_inputs(&mut inputs).then(|| {
+            inputs
+                .into_iter()
+                .map(|variable| encode_variable(self.encoded_variables, variable))
+                .collect::<Vec<_>>()
+        });
+        let answers = RefCell::new(FxHashMap::<Vec<Option<D::InternalTerm>>, bool>::default());
+        Ok(move |tuple: &InternalTuple<D::InternalTerm>| {
+            let Some(inputs) = &known else {
+                return eval(tuple.clone()).next().is_some();
+            };
+            let key = inputs
+                .iter()
+                .map(|input| tuple.get(*input).cloned())
+                .collect::<Vec<_>>();
+            if let Some(answer) = answers.borrow().get(&key) {
+                return *answer;
+            }
+            match eval(tuple.clone()).next() {
+                Some(Err(_)) => true,
+                solution => {
+                    let answer = solution.is_some();
+                    let mut answers = answers.borrow_mut();
+                    if answers.len() >= EXISTS_CAPACITY {
+                        answers.clear();
+                    }
+                    answers.insert(key, answer);
+                    answer
+                }
+            }
+        })
     }
 
     fn internalize_named_node(

@@ -1,9 +1,13 @@
 //! The planned joins give the solutions of the evaluation without any optimization.
 
+#![cfg(test)]
+#![allow(clippy::panic_in_result_fn)]
+
 use oxrdf::{Dataset, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use spareval::{CancellationToken, QueryEvaluator, QueryResults};
 use spargebra::SparqlParser;
 use std::error::Error;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
 const PREFIXES: &str =
@@ -129,6 +133,26 @@ const QUERIES: &[&str] = &[
     "SELECT ?s ?p ?o WHERE { ?s ?p ?o . FILTER(?p IN (ex:in, ex:next, ex:in)) ?s a ex:Church }",
     "SELECT ?s ?t WHERE { ?s a ?t . FILTER(?t = ex:Cafe || ?t = ex:none) }",
     "SELECT ?s ?o WHERE { ?s ex:price ?o . FILTER(?o IN (1, 2.0, 3)) }",
+    // A variable with a value in only some of the solutions of a part
+    "SELECT ?c ?e ?x ?y WHERE { VALUES ?c { ex:Cafe ex:Church } VALUES ?e { ex:Bar ex:Thing } { ?c ex:sub* ?x } UNION { ?e ex:sub* ?x } ?x ex:disjoint ?y . { ?c ex:sub* ?y } UNION { ?e ex:sub* ?y } }",
+    "SELECT ?s ?t ?x WHERE { ?s a ex:Cafe ; ex:in ex:town1 . { ?s ex:next ?x } UNION { ?t ex:next ?x } VALUES ?t { ex:shop1 ex:shop2 } }",
+    "SELECT ?s ?x ?y WHERE { { ?s a ex:Bar OPTIONAL { ?s ex:next ?x } } { ?y a ex:Church OPTIONAL { ?y ex:next ?x } } }",
+    "SELECT ?s ?x WHERE { VALUES (?s ?x) { (ex:shop1 UNDEF) (UNDEF ex:shop2) (ex:shop3 ex:shop4) } { ?s ex:next ?z } UNION { ?x ex:next ?z } }",
+    // Values that are computed in a part of a join
+    "SELECT ?a ?b ?k WHERE { ?a a ex:Cafe ; ex:name ?n . BIND(LCASE(?n) AS ?j) ?b a ex:Church ; ex:name ?m . BIND(LCASE(STR(?m)) AS ?k) FILTER(CONTAINS(?k, ?j)) }",
+    "SELECT ?a ?x ?k WHERE { ?a a ex:Cafe OPTIONAL { ?a ex:next ?x . ?x ex:price ?p } BIND(?p + 1 AS ?k) }",
+    "SELECT ?a ?x ?k ?l WHERE { ?a a ex:Cafe ; ex:price ?q OPTIONAL { ?a ex:next ?x . ?x ex:price ?p } BIND(?q + 1 AS ?k) BIND(?k + 1 AS ?l) }",
+    "SELECT ?a ?k WHERE { { SELECT ?a ?n WHERE { ?a a ex:Bar ; ex:name ?n } } ?a ex:in ?t . ?t ex:name ?m . BIND(CONCAT(?n, ?m) AS ?k) }",
+    // A variable of a solution before that is not in the scope of a nested group
+    "SELECT ?s ?x ?y WHERE { ?s a ex:Cafe OPTIONAL { ?s ex:next ?x OPTIONAL { ?y a ex:Bar BIND(STR(?s) AS ?k) FILTER(!BOUND(?k)) } } }",
+    // Filters of values that a part may not have
+    "SELECT ?a ?k ?x WHERE { ?a a ex:Cafe ; ex:price ?q . BIND(?q + 1 AS ?k) OPTIONAL { ?a ex:next ?x } FILTER(!BOUND(?k) || ?k > 5) }",
+    "SELECT ?a ?x ?y WHERE { ?a a ex:Bar OPTIONAL { ?a ex:next ?x } OPTIONAL { ?x ex:next ?y } FILTER(!BOUND(?x) || ?x != ex:shop1) }",
+    "SELECT ?a ?x ?y WHERE { ?a a ex:Bar OPTIONAL { ?a ex:next ?x } OPTIONAL { ?a ex:in ?x } FILTER(!BOUND(?x) || ?x != ex:town1) FILTER NOT EXISTS { ?x ex:next ?y . ?y a ex:Church } }",
+    // The same `EXISTS` for many solutions
+    "SELECT ?s ?t WHERE { ?s ex:in ?t . FILTER EXISTS { ?x ex:in ?t ; a ex:Church ; ex:next ?y } }",
+    "SELECT ?s ?t WHERE { ?s ex:in ?t . FILTER NOT EXISTS { { SELECT ?t (COUNT(?x) AS ?n) WHERE { ?x ex:in ?t } GROUP BY ?t } FILTER(?n > 12) } }",
+    "SELECT ?s ?t ?n WHERE { ?s ex:in ?t OPTIONAL { ?s ex:next ?n } FILTER NOT EXISTS { ?n ex:in ?t } }",
     // Parts that are evaluated for each solution
     "SELECT ?s ?x WHERE { ?s ex:in ex:town1 . { ?s ex:next ?x } UNION { ?x ex:next ?s . ?x a ex:Cafe } UNION { ?s a ?c . ?x ex:disjoint ?c } }",
     "SELECT ?s ?x ?y WHERE { ?s a ex:Bar . OPTIONAL { ?s ex:next ?x . OPTIONAL { ?x ex:in ?t . ?t ex:in ?y } } }",
@@ -249,8 +273,8 @@ fn any_query(numbers: &mut Numbers) -> String {
             "ex:r/ex:s*",
             "^ex:s",
         ];
-        let mut query = String::new();
-        for _ in 0..(1 + numbers.next(3)) {
+        let mut parts = Vec::new();
+        for _ in 0..=numbers.next(3) {
             let subject = if numbers.next(8) == 0 {
                 format!("ex:t{}", numbers.next(6))
             } else {
@@ -266,15 +290,15 @@ fn any_query(numbers: &mut Numbers) -> String {
             } else {
                 VARIABLES[numbers.next(5)].to_owned()
             };
-            query += &format!("{subject} {path} {object} . ");
+            parts.push(format!("{subject} {path} {object} ."));
         }
         for _ in 0..numbers.next(3) {
             let first = numbers.next(5);
             let a = VARIABLES[first];
             let b = VARIABLES[(first + 1 + numbers.next(4)) % 5];
             let i = numbers.next(6);
-            let kind = numbers.next(if depth == 0 { 7 } else { 12 });
-            query += &match kind {
+            let kind = numbers.next(if depth == 0 { 9 } else { 14 });
+            parts.push(match kind {
                 0 => format!("FILTER({a} != {b}) "),
                 1 => format!("FILTER(LCASE(STR({a})) = LCASE(STR({b}))) "),
                 2 => format!("FILTER({a} IN (ex:t{i}, ex:t{})) ", i + 1),
@@ -282,21 +306,31 @@ fn any_query(numbers: &mut Numbers) -> String {
                 4 => format!("VALUES {a} {{ ex:t{i} ex:t{} }} ", i + 1),
                 5 => format!("FILTER(CONTAINS(STR({a}), \"{i}\")) "),
                 6 => format!("FILTER(STR({a}) < STR({b})) "),
-                7 => format!("OPTIONAL {{ {} }} ", pattern(numbers, depth - 1)),
-                8 => format!("FILTER NOT EXISTS {{ {} }} ", pattern(numbers, depth - 1)),
-                9 => format!(
+                7 | 8 => {
+                    // A new variable, also of a value that some solutions do not have
+                    let key = numbers.next(1_000_000);
+                    let filter = if kind == 7 {
+                        format!("CONTAINS(?k{key}, \"{i}\")")
+                    } else {
+                        format!("!BOUND(?k{key}) || ?k{key} < STR({b})")
+                    };
+                    format!("BIND(LCASE(STR({a})) AS ?k{key}) FILTER({filter}) ")
+                }
+                9 => format!("OPTIONAL {{ {} }} ", pattern(numbers, depth - 1)),
+                10 => format!("FILTER NOT EXISTS {{ {} }} ", pattern(numbers, depth - 1)),
+                11 => format!(
                     "{{ {} }} UNION {{ {} }} ",
                     pattern(numbers, depth - 1),
                     pattern(numbers, depth - 1)
                 ),
-                10 => format!("MINUS {{ {} }} ", pattern(numbers, depth - 1)),
+                12 => format!("MINUS {{ {} }} ", pattern(numbers, depth - 1)),
                 _ => format!(
                     "{{ SELECT DISTINCT {a} {b} WHERE {{ {} }} }} ",
                     pattern(numbers, depth - 1)
                 ),
-            };
+            });
         }
-        query
+        parts.join(" ")
     }
     format!(
         "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?a) AS ?na) (COUNT(DISTINCT ?b) AS ?nb) (COUNT(DISTINCT ?c) AS ?nc) WHERE {{ {} }}",
@@ -351,18 +385,18 @@ fn in_time(
 ) -> Option<Result<Vec<String>, Box<dyn Error>>> {
     let token = CancellationToken::new();
     let evaluator = evaluator.with_cancellation_token(token.clone());
-    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    let (sender, receiver) = channel::<()>();
     std::thread::scope(|scope| {
         let timer = token.clone();
         scope.spawn(move || {
-            if receiver.recv_timeout(Duration::from_millis(200)).is_err() {
+            if receiver.recv_timeout(Duration::from_millis(200)) == Err(RecvTimeoutError::Timeout) {
                 timer.cancel();
             }
         });
         let result = solutions(&evaluator, query, dataset);
         // The error of a cancelled `EXISTS` is not the one of the query
         let is_whole = !token.is_cancelled();
-        let _ = sender.send(());
+        drop(sender); // The evaluation is over
         is_whole.then_some(result)
     })
 }

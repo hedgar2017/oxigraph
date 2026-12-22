@@ -64,6 +64,11 @@ pub enum Expression {
     FunctionCall(Function, Vec<Self>),
 }
 
+/// If all of them are true, also after a false one: each collects its variables
+fn collect_all(parts: impl Iterator<Item = bool>) -> bool {
+    parts.fold(true, |all, part| all & part)
+}
+
 impl Expression {
     /// Calls `callback` with the pattern of each `EXISTS` of the expression outside an other one
     pub(crate) fn visit_exists(&self, callback: &mut dyn FnMut(&GraphPattern)) {
@@ -100,6 +105,58 @@ impl Expression {
                 c.visit_exists(callback);
             }
         }
+    }
+
+    /// Collects all the variables of the expression, also the ones without a value outside its patterns.
+    ///
+    /// It is false if two evaluations for the same values may give different results.
+    pub fn collect_inputs<'a>(&'a self, variables: &mut HashSet<&'a Variable>) -> bool {
+        match self {
+            Self::NamedNode(_) | Self::Literal(_) => true,
+            Self::Variable(variable) | Self::Bound(variable) => {
+                variables.insert(variable);
+                true
+            }
+            Self::Exists(inner) => inner.collect_inputs(variables),
+            Self::FunctionCall(function, inner) => {
+                let is_repeatable = match function {
+                    Function::Rand | Function::Uuid | Function::StrUuid | Function::BNode => false,
+                    Function::Custom(name) => name.as_str() == crate::EQUALITY_KEY,
+                    _ => true,
+                };
+                inner
+                    .iter()
+                    .fold(is_repeatable, |all, e| e.collect_inputs(variables) && all)
+            }
+            Self::Or(inner) | Self::And(inner) | Self::Coalesce(inner) => {
+                collect_all(inner.iter().map(|e| e.collect_inputs(variables)))
+            }
+            Self::Equal(a, b)
+            | Self::SameTerm(a, b)
+            | Self::Greater(a, b)
+            | Self::GreaterOrEqual(a, b)
+            | Self::Less(a, b)
+            | Self::LessOrEqual(a, b)
+            | Self::Add(a, b)
+            | Self::Subtract(a, b)
+            | Self::Multiply(a, b)
+            | Self::Divide(a, b) => a.collect_inputs(variables) & b.collect_inputs(variables),
+            Self::UnaryPlus(inner) | Self::UnaryMinus(inner) | Self::Not(inner) => {
+                inner.collect_inputs(variables)
+            }
+            Self::If(a, b, c) => {
+                a.collect_inputs(variables)
+                    & b.collect_inputs(variables)
+                    & c.collect_inputs(variables)
+            }
+        }
+    }
+
+    /// If an `EXISTS` is a part of the expression
+    pub fn has_exists(&self) -> bool {
+        let mut has_exists = false;
+        self.visit_exists(&mut |_| has_exists = true);
+        has_exists
     }
 
     pub fn or_all(args: impl IntoIterator<Item = Self>) -> Self {
@@ -1147,6 +1204,76 @@ impl GraphPattern {
                     callback(v);
                 }
             }
+        }
+    }
+
+    /// Collects all the variables of the pattern, also the ones without a value outside it.
+    ///
+    /// It is false if two evaluations for the same values may give different results.
+    pub fn collect_inputs<'a>(&'a self, variables: &mut HashSet<&'a Variable>) -> bool {
+        self.lookup_used_variables(&mut |variable| {
+            variables.insert(variable);
+        });
+        match self {
+            Self::Values { .. }
+            | Self::QuadPattern { .. }
+            | Self::Path { .. }
+            | Self::Graph { .. } => true,
+            Self::Filter { inner, expression }
+            | Self::Extend {
+                inner, expression, ..
+            } => inner.collect_inputs(variables) & expression.collect_inputs(variables),
+            Self::Union { inner } => collect_all(inner.iter().map(|e| e.collect_inputs(variables))),
+            Self::Join { left, right, .. } | Self::Minus { left, right, .. } => {
+                left.collect_inputs(variables) & right.collect_inputs(variables)
+            }
+            #[cfg(feature = "sep-0006")]
+            Self::Lateral { left, right } => {
+                left.collect_inputs(variables) & right.collect_inputs(variables)
+            }
+            Self::LeftJoin {
+                left,
+                right,
+                expression,
+                ..
+            } => {
+                left.collect_inputs(variables)
+                    & right.collect_inputs(variables)
+                    & expression.collect_inputs(variables)
+            }
+            Self::OrderBy { inner, expression } => expression.iter().fold(
+                inner.collect_inputs(variables),
+                |all, (OrderExpression::Asc(e) | OrderExpression::Desc(e))| {
+                    e.collect_inputs(variables) && all
+                },
+            ),
+            Self::Project { inner, .. }
+            | Self::Distinct { inner }
+            | Self::Reduced { inner }
+            | Self::Slice { inner, .. } => inner.collect_inputs(variables),
+            // The data of an other server may change
+            Self::Service { .. } => false,
+            Self::Group {
+                inner, aggregates, ..
+            } => aggregates
+                .iter()
+                .fold(
+                    inner.collect_inputs(variables),
+                    |all, (_, aggregate)| match aggregate {
+                        AggregateExpression::CountSolutions { .. } => all,
+                        AggregateExpression::FunctionCall { name, expr, .. } => {
+                            expr.collect_inputs(variables)
+                                && !matches!(name, AggregateFunction::Custom(_))
+                                && all
+                        }
+                        AggregateExpression::CustomFunctionCall { args, .. } => {
+                            for arg in args {
+                                arg.collect_inputs(variables);
+                            }
+                            false
+                        }
+                    },
+                ),
         }
     }
 

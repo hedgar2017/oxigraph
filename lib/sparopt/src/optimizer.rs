@@ -322,8 +322,8 @@ impl Optimizer {
                 let mut right_filters = Vec::new();
                 let mut final_filters = Vec::new();
                 for filter in filters {
-                    let push_left = are_all_expression_variables_bound(&filter, &left_types);
-                    let push_right = are_all_expression_variables_bound(&filter, &right_types);
+                    let push_left = is_decided_by(&filter, &left_types, &right_types);
+                    let push_right = is_decided_by(&filter, &right_types, &left_types);
                     if push_left {
                         if push_right {
                             left_filters.push(filter.clone());
@@ -349,10 +349,11 @@ impl Optimizer {
             #[cfg(feature = "sep-0006")]
             GraphPattern::Lateral { left, right } => {
                 let left_types = infer_graph_pattern_types(&left, input_types.clone());
+                let right_types = infer_graph_pattern_types(&right, input_types.clone());
                 let mut left_filters = Vec::new();
                 let mut right_filters = Vec::new();
                 for filter in filters {
-                    let push_left = are_all_expression_variables_bound(&filter, &left_types);
+                    let push_left = is_decided_by(&filter, &left_types, &right_types);
                     if push_left {
                         left_filters.push(filter);
                     } else {
@@ -384,7 +385,7 @@ impl Optimizer {
                 let mut right_filters = Vec::new();
                 let mut final_filters = Vec::new();
                 for filter in filters {
-                    let push_left = are_all_expression_variables_bound(&filter, &left_types);
+                    let push_left = is_decided_by(&filter, &left_types, &right_types);
                     if push_left {
                         left_filters.push(filter);
                     } else {
@@ -642,11 +643,18 @@ impl Optimizer {
             } => {
                 let expression =
                     Self::reorder_expression(statistics, expression, &inner, input_types);
-                GraphPattern::extend(
-                    Self::reorder_joins(statistics, *inner, input_types),
-                    variable,
-                    expression,
-                )
+                let inner = Self::reorder_joins(statistics, *inner, input_types);
+                if statistics.is_empty()
+                    || expression.has_exists()
+                    || !expression.collect_inputs(&mut HashSet::new())
+                    || input_types.get(&variable) != VariableType::UNDEF
+                {
+                    return GraphPattern::extend(inner, variable, expression);
+                }
+                match Self::extend_part(inner, &variable, &expression, input_types) {
+                    Ok(extended) => extended,
+                    Err(inner) => GraphPattern::extend(*inner, variable, expression),
+                }
             }
             GraphPattern::Filter { inner, expression } => {
                 Self::reorder_join(statistics, *inner, conjuncts(expression), input_types)
@@ -695,6 +703,134 @@ impl Optimizer {
                 variables,
                 aggregates,
             ),
+        }
+    }
+
+    /// Computes the variable in the part of a join that has all the values of the expression, once for
+    /// each solution of this part and not for each one of the join.
+    ///
+    /// It is the pattern as it was if no part of a join has all of them.
+    fn extend_part(
+        pattern: GraphPattern,
+        variable: &Variable,
+        expression: &Expression,
+        input_types: &VariableTypes,
+    ) -> Result<GraphPattern, Box<GraphPattern>> {
+        let is_whole = |part: &GraphPattern| {
+            let types = infer_graph_pattern_types(part, input_types.clone());
+            let mut variables = HashSet::new();
+            expression.collect_inputs(&mut variables);
+            variables.iter().any(|v| input_types.get(v).undef)
+                && are_all_expression_variables_bound(expression, &types)
+        };
+        let is_without = |part: &GraphPattern| {
+            let mut variables = HashSet::new();
+            part.collect_inputs(&mut variables);
+            !variables.contains(variable)
+        };
+        let extend = |part: GraphPattern| {
+            Self::extend_part(part, variable, expression, input_types)
+                .unwrap_or_else(|p| GraphPattern::extend(*p, variable.clone(), expression.clone()))
+        };
+        match pattern {
+            GraphPattern::Join {
+                left,
+                right,
+                algorithm,
+            } => {
+                if is_whole(&left) && is_without(&right) {
+                    Ok(GraphPattern::join(extend(*left), *right, algorithm))
+                } else if is_whole(&right) && is_without(&left) {
+                    Ok(GraphPattern::join(*left, extend(*right), algorithm))
+                } else {
+                    Err(Box::new(GraphPattern::Join {
+                        left,
+                        right,
+                        algorithm,
+                    }))
+                }
+            }
+            #[cfg(feature = "sep-0006")]
+            GraphPattern::Lateral { left, right } => {
+                if is_whole(&left) && is_without(&right) {
+                    Ok(GraphPattern::lateral(extend(*left), *right))
+                } else {
+                    Err(Box::new(GraphPattern::Lateral { left, right }))
+                }
+            }
+            GraphPattern::LeftJoin {
+                left,
+                right,
+                expression: condition,
+                algorithm,
+            } => {
+                let mut variables = HashSet::new();
+                condition.collect_inputs(&mut variables);
+                if is_whole(&left) && is_without(&right) && !variables.contains(variable) {
+                    Ok(GraphPattern::left_join(
+                        extend(*left),
+                        *right,
+                        condition,
+                        algorithm,
+                    ))
+                } else {
+                    Err(Box::new(GraphPattern::LeftJoin {
+                        left,
+                        right,
+                        expression: condition,
+                        algorithm,
+                    }))
+                }
+            }
+            GraphPattern::Filter {
+                inner,
+                expression: condition,
+            } => {
+                let mut variables = HashSet::new();
+                condition.collect_inputs(&mut variables);
+                if variables.contains(variable) {
+                    return Err(Box::new(GraphPattern::Filter {
+                        inner,
+                        expression: condition,
+                    }));
+                }
+                match Self::extend_part(*inner, variable, expression, input_types) {
+                    Ok(inner) => Ok(GraphPattern::filter(inner, condition)),
+                    Err(inner) => Err(Box::new(GraphPattern::Filter {
+                        inner,
+                        expression: condition,
+                    })),
+                }
+            }
+            GraphPattern::Extend {
+                inner,
+                variable: other,
+                expression: value,
+            } => {
+                let mut variables = HashSet::new();
+                value.collect_inputs(&mut variables);
+                let is_before = !variables.contains(variable) && other != *variable && {
+                    let mut variables = HashSet::new();
+                    expression.collect_inputs(&mut variables);
+                    !variables.contains(&other)
+                };
+                if !is_before {
+                    return Err(Box::new(GraphPattern::Extend {
+                        inner,
+                        variable: other,
+                        expression: value,
+                    }));
+                }
+                match Self::extend_part(*inner, variable, expression, input_types) {
+                    Ok(inner) => Ok(GraphPattern::extend(inner, other, value)),
+                    Err(inner) => Err(Box::new(GraphPattern::Extend {
+                        inner,
+                        variable: other,
+                        expression: value,
+                    })),
+                }
+            }
+            other => Err(Box::new(other)),
         }
     }
 
@@ -811,7 +947,7 @@ impl Optimizer {
             .unwrap()
             .0;
         // The patterns of an `EXISTS` are planned for the solutions of the join
-        if filters.iter().any(has_exists) {
+        if filters.iter().any(Expression::has_exists) {
             let joined_types = infer_graph_pattern_types(&joined, input_types.clone());
             let joined_statistics = statistics.after(&joined, input_types);
             filters = filters
@@ -905,12 +1041,6 @@ pub(crate) fn with_filters_pushed<'a>(
             input_types,
         ))
     }
-}
-
-fn has_exists(expression: &Expression) -> bool {
-    let mut has_exists = false;
-    expression.visit_exists(&mut |_| has_exists = true);
-    has_exists
 }
 
 /// The function of the key of a value in a join by an equality: two equal values always have the same key.
@@ -1065,10 +1195,8 @@ impl<'a> ComputedEquality<'a> {
             return None;
         };
         let is_side = |side: &Expression| {
-            let mut has_exists = false;
-            side.visit_exists(&mut |_| has_exists = true);
             let variables = side.used_variables();
-            !has_exists
+            !side.has_exists()
                 && !variables.is_empty()
                 && variables.into_iter().all(|variable| {
                     // Its value never changes with an other child: each child with the variable
@@ -1475,7 +1603,7 @@ impl<'a> JoinPlanner<'a> {
                 .iter()
                 .filter(|variable| {
                     self.input_types.get(variable).undef
-                        && !child.types.get(variable).undef
+                        && child.types.get(variable) != VariableType::UNDEF
                         && !without.contains(variable)
                 })
                 .collect::<HashSet<_>>();
@@ -1717,7 +1845,7 @@ impl<'a> JoinPlanner<'a> {
             {
                 continue;
             }
-            if has_exists(filter) {
+            if filter.has_exists() {
                 others *= selectivity(filter);
             } else {
                 kept = sampler.filtered(&kept, filter)?;
@@ -1964,7 +2092,9 @@ impl<'a> JoinPlanner<'a> {
             .equalities
             .iter()
             .find_map(|equality| equality.between(&first.types, &second.types));
-        if keys.is_empty() && equality.is_none() {
+        // A variable may also have a value in only some of the solutions of a part, as in a `UNION`
+        let is_common = has_common_variables(&first.types, &second.types, self.input_types);
+        if !is_common && equality.is_none() {
             // Each of a few values of the query with each other one: a next part may have both
             let is_values = |part: &JoinPlan| matches!(part.pattern, GraphPattern::Values { .. });
             let rows = first.rows * second.rows;
@@ -1999,7 +2129,7 @@ impl<'a> JoinPlanner<'a> {
                 });
         let mut steps = Vec::new();
         #[cfg(feature = "sep-0006")]
-        if let ([child], false) = (second.children.as_slice(), keys.is_empty()) {
+        if let ([child], true) = (second.children.as_slice(), is_common) {
             let access = self.children[*child].access(self.statistics, &first.types);
             if is_fit_for_for_loop_join(&access.pattern, self.input_types, &first.types) {
                 let read = counts
@@ -2018,7 +2148,8 @@ impl<'a> JoinPlanner<'a> {
             }
         }
         let read = first.cost + second.cost + HASHED * (first.rows + second.rows);
-        if !keys.is_empty() {
+        if is_common {
+            // Without a key it is each solution of a part with each one of the other
             steps.push(JoinStep {
                 cost: read + joined,
                 rows: counted.unwrap_or(joined * kept),
@@ -2155,7 +2286,10 @@ fn is_fit_for_for_loop_join(
             expression,
             ..
         } => {
-            if !is_fit_for_for_loop_join(left, global_input_types, entry_types) {
+            // The right side is evaluated for the entry too
+            if !is_fit_for_for_loop_join(left, global_input_types, entry_types)
+                || !is_fit_for_for_loop_join(right, global_input_types, entry_types)
+            {
                 return false;
             }
 
@@ -2228,6 +2362,24 @@ fn are_all_expression_variables_bound(
         .all(|v| !variable_types.get(v).undef)
 }
 
+/// If the value of the expression on a solution of two parts is the one on the solution of the first
+/// part: this one has the value of each variable, or the other one has none.
+///
+/// An `EXISTS` costs more than a join, and so it stays after the joins if a variable has no value.
+fn is_decided_by(expression: &Expression, part: &VariableTypes, other: &VariableTypes) -> bool {
+    if are_all_expression_variables_bound(expression, part) {
+        return true;
+    }
+    if expression.has_exists() {
+        return false;
+    }
+    let mut variables = HashSet::new();
+    expression.collect_inputs(&mut variables);
+    variables
+        .into_iter()
+        .all(|v| !part.get(v).undef || other.get(v) == VariableType::UNDEF)
+}
+
 fn are_no_expression_variables_bound(
     expression: &Expression,
     variable_types: &VariableTypes,
@@ -2286,14 +2438,16 @@ fn is_expression_fit_for_for_loop_join(
     }
 }
 
+/// If a solution of each side may have a value of the same variable
 fn has_common_variables(
     left: &VariableTypes,
     right: &VariableTypes,
     input_types: &VariableTypes,
 ) -> bool {
-    // TODO: we should be smart and count as shared variables FILTER(?a = ?b)
     left.iter().any(|(variable, left_type)| {
-        !left_type.undef && !right.get(variable).undef && input_types.get(variable).undef
+        *left_type != VariableType::UNDEF
+            && right.get(variable) != VariableType::UNDEF
+            && input_types.get(variable).undef
     })
 }
 
