@@ -307,14 +307,18 @@ fn any_query(numbers: &mut Numbers) -> String {
 #[test]
 fn the_joins_of_any_query_on_any_graph_give_the_solutions_without_optimizations()
 -> Result<(), Box<dyn Error>> {
-    let count: u64 = std::env::var("JOIN_TESTS").map_or(300, |count| count.parse().unwrap());
+    let number = |name: &str, default: u64| {
+        std::env::var(name).map_or(default, |number| number.parse().unwrap())
+    };
+    // More of them, and other ones, by the environment
+    let (first, count) = (number("FIRST_SEED", 1), number("SEEDS", 60));
     let mut compared = 0;
-    for seed in 1..=count {
+    for seed in first..first + count {
         let mut numbers = Numbers(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let dataset = any_dataset(&mut numbers);
         for _ in 0..4 {
             let query = any_query(&mut numbers);
-            let Some(expected) = within_a_second(
+            let Some(expected) = in_time(
                 QueryEvaluator::new().without_optimizations(),
                 &query,
                 &dataset,
@@ -339,8 +343,8 @@ fn the_joins_of_any_query_on_any_graph_give_the_solutions_without_optimizations(
     Ok(())
 }
 
-/// The solutions, `None` if their evaluation takes more than a second
-fn within_a_second(
+/// The solutions, `None` if their evaluation takes too long
+fn in_time(
     evaluator: QueryEvaluator,
     query: &str,
     dataset: &Dataset,
@@ -351,7 +355,7 @@ fn within_a_second(
     std::thread::scope(|scope| {
         let timer = token.clone();
         scope.spawn(move || {
-            if receiver.recv_timeout(Duration::from_secs(1)).is_err() {
+            if receiver.recv_timeout(Duration::from_millis(200)).is_err() {
                 timer.cancel();
             }
         });

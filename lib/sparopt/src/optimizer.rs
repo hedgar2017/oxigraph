@@ -2275,7 +2275,14 @@ fn is_expression_fit_for_for_loop_join(
                 && is_expression_fit_for_for_loop_join(b, input_types, entry_types)
                 && is_expression_fit_for_for_loop_join(c, input_types, entry_types)
         }
-        Expression::Exists(inner) => is_fit_for_for_loop_join(inner, input_types, entry_types),
+        Expression::Exists(inner) => {
+            // Without a value in the solution of the filter, a variable of the pattern has none there
+            let mut is_fit = true;
+            inner.lookup_used_variables(&mut |v| {
+                is_fit &= !input_types.get(v).undef || entry_types.get(v) == VariableType::UNDEF;
+            });
+            is_fit && is_fit_for_for_loop_join(inner, input_types, entry_types)
+        }
     }
 }
 
