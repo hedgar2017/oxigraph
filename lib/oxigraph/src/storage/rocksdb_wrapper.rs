@@ -844,19 +844,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn scan_prefix(&self, column_family: &ColumnFamily, prefix: &[u8]) -> Iter<'a> {
-        // We generate the upper bound
-        let upper_bound = {
-            let mut bound = prefix.to_vec();
-            let mut found = false;
-            for c in bound.iter_mut().rev() {
-                if *c < u8::MAX {
-                    *c += 1;
-                    found = true;
-                    break;
-                }
-            }
-            found.then_some(bound)
-        };
+        let upper_bound = upper_bound(prefix);
 
         unsafe {
             let options = oxrocksdb_readoptions_create_copy(self.options);
@@ -904,6 +892,62 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// An estimate of the count of the keys with a prefix, from the part of the size of the column
+    /// family that they have and without a read of them.
+    pub fn estimate_len(
+        &self,
+        column_family: &ColumnFamily,
+        prefix: &[u8],
+    ) -> Result<u64, StorageError> {
+        let db = match &self.inner {
+            InnerReader::ReadOnly(inner) => inner.db,
+            InnerReader::ReadWrite(inner) => inner.db.db,
+            InnerReader::Transaction(inner) => inner.db.db,
+        };
+        let mut keys = 0;
+        if unsafe {
+            rocksdb_property_int_cf(
+                db,
+                column_family.0,
+                c"rocksdb.estimate-num-keys".as_ptr(),
+                &raw mut keys,
+            )
+        } != 0
+        {
+            return Ok(0);
+        }
+        if prefix.is_empty() {
+            return Ok(keys);
+        }
+        // The first range is the whole column family: no key is after 64 bytes of the last value
+        let last = [u8::MAX; 64];
+        let end = upper_bound(prefix).unwrap_or_else(|| last.to_vec());
+        let starts = [ptr::null(), prefix.as_ptr().cast()];
+        let start_lens = [0, prefix.len()];
+        let ends = [last.as_ptr().cast(), end.as_ptr().cast()];
+        let end_lens = [last.len(), end.len()];
+        let mut sizes = [0_u64; 2];
+        unsafe {
+            ffi_result!(rocksdb_approximate_sizes_cf_with_flags(
+                db,
+                column_family.0,
+                2,
+                starts.as_ptr(),
+                start_lens.as_ptr(),
+                ends.as_ptr(),
+                end_lens.as_ptr(),
+                3, // The tables in memory and the files
+                sizes.as_mut_ptr(),
+            ))
+        }?;
+        let [whole, part] = sizes;
+        Ok(
+            (u128::from(keys) * u128::from(part) / u128::from(whole.max(1)))
+                .try_into()
+                .unwrap_or(u64::MAX),
+        )
+    }
+
     pub fn len(&self, column_family: &ColumnFamily) -> Result<usize, StorageError> {
         let mut count = 0;
         let mut iter = self.iter(column_family);
@@ -920,6 +964,18 @@ impl<'a> Reader<'a> {
         iter.status()?; // We make sure there is no read problem
         Ok(!iter.is_valid())
     }
+}
+
+/// The first key after each key with a prefix, `None` if there is none
+fn upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut bound = prefix.to_vec();
+    for c in bound.iter_mut().rev() {
+        if *c < u8::MAX {
+            *c += 1;
+            return Some(bound);
+        }
+    }
+    None
 }
 
 /// Write-only operation on the database

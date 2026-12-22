@@ -245,6 +245,34 @@ impl<'a> StorageReader<'a> {
         }
     }
 
+    /// An estimate of the count of the quads of a pattern in all the graphs, `None` without one
+    pub fn estimate_quads_for_pattern(
+        &self,
+        #[cfg_attr(
+            any(target_family = "wasm", not(feature = "rocksdb")),
+            expect(unused_variables)
+        )]
+        subject: Option<&EncodedTerm>,
+        #[cfg_attr(
+            any(target_family = "wasm", not(feature = "rocksdb")),
+            expect(unused_variables)
+        )]
+        predicate: Option<&EncodedTerm>,
+        #[cfg_attr(
+            any(target_family = "wasm", not(feature = "rocksdb")),
+            expect(unused_variables)
+        )]
+        object: Option<&EncodedTerm>,
+    ) -> Option<u64> {
+        match &self.kind {
+            #[cfg(all(not(target_family = "wasm"), feature = "rocksdb"))]
+            StorageReaderKind::RocksDb(reader) => reader
+                .estimate_quads_for_pattern(subject, predicate, object)
+                .ok(),
+            StorageReaderKind::Memory(_) => None,
+        }
+    }
+
     pub fn named_graphs(&self) -> DecodingGraphIterator<'a> {
         DecodingGraphIterator {
             kind: match &self.kind {

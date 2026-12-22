@@ -320,6 +320,10 @@ impl VariableTypes {
             .unwrap_or(VariableType::UNDEF)
     }
 
+    pub fn set(&mut self, variable: Variable, t: VariableType) {
+        self.inner.insert(variable, t);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&Variable, &VariableType)> {
         self.inner.iter()
     }
@@ -419,7 +423,7 @@ impl VariableType {
         #[cfg(feature = "sparql-12")]
         triple: true,
     };
-    const TERM: Self = Self {
+    pub const TERM: Self = Self {
         undef: false,
         named_node: true,
         blank_node: true,

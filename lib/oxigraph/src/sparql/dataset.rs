@@ -71,6 +71,18 @@ impl<'a> QueryableDataset<'a> for DatasetView<'a> {
             })
     }
 
+    fn estimate_internal_quads_for_pattern(
+        &self,
+        subject: Option<&EncodedTerm>,
+        predicate: Option<&EncodedTerm>,
+        object: Option<&EncodedTerm>,
+    ) -> Option<usize> {
+        self.reader
+            .estimate_quads_for_pattern(subject, predicate, object)?
+            .try_into()
+            .ok()
+    }
+
     fn internal_named_graphs(
         &self,
     ) -> impl Iterator<Item = Result<EncodedTerm, StorageError>> + use<'a> {

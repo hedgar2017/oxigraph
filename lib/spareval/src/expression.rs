@@ -15,6 +15,7 @@ use regex::{Regex, RegexBuilder};
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 use spargebra::algebra::Function;
+use sparopt::EQUALITY_KEY;
 use sparopt::algebra::{Expression, GraphPattern};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -1326,6 +1327,10 @@ pub fn build_expression_evaluator<'a, C: ExpressionEvaluatorContext<'a>>(
                 let e = build_expression_evaluator(&parameters[0], context)?;
                 Rc::new(move |tuple| Some(matches!(e(tuple)?, ExpressionTerm::Triple(_)).into()))
             }
+            Function::Custom(function_name) if function_name.as_str() == EQUALITY_KEY => {
+                let e = build_expression_evaluator(&parameters[0], context)?;
+                Rc::new(move |tuple| Some(equality_key(e(tuple)?)))
+            }
             Function::Custom(function_name) => {
                 if let Some(function) = context.custom_functions().get(function_name).cloned() {
                     let args = parameters
@@ -2412,4 +2417,29 @@ mod tests {
             "{buffer} is not a valid UUID"
         );
     }
+}
+
+/// The key of a value in a join by an equality: two equal values have the same key, and the filter of
+/// the equality is still evaluated on each solution of the join.
+fn equality_key(term: ExpressionTerm) -> ExpressionTerm {
+    let number = match term {
+        ExpressionTerm::NamedNode(_)
+        | ExpressionTerm::BlankNode(_)
+        | ExpressionTerm::StringLiteral(_)
+        | ExpressionTerm::LangStringLiteral { .. } => return term,
+        ExpressionTerm::IntegerLiteral(number) => Double::from(number),
+        ExpressionTerm::DecimalLiteral(number) => Double::from(number),
+        ExpressionTerm::FloatLiteral(number) => Double::from(number),
+        ExpressionTerm::DoubleLiteral(number) => number,
+        // One key for the values of each other datatype
+        _ => return ExpressionTerm::BooleanLiteral(true.into()),
+    };
+    // Two equal numbers may still differ in a conversion: a float has less digits than a decimal
+    ExpressionTerm::FloatLiteral(Float::from(f32_of(f64::from(number))))
+}
+
+#[expect(clippy::cast_possible_truncation)]
+fn f32_of(number: f64) -> f32 {
+    // Minus zero is equal to zero
+    if number == 0. { 0. } else { number as f32 }
 }

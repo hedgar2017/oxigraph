@@ -28,8 +28,8 @@ use sparopt::algebra::{
     AggregateExpression, Expression, GraphPattern, JoinAlgorithm, LeftJoinAlgorithm,
     MinusAlgorithm, OrderExpression,
 };
-use sparopt::{COUNTED_QUADS, QuadPatternStatistics, Statistics};
-use std::cell::Cell;
+use sparopt::{COUNTED_QUADS, PathConstants, QuadPatternStatistics, Statistics};
+use std::cell::{Cell, RefCell};
 use std::cmp::{Ordering, max};
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -113,6 +113,21 @@ impl<'a, D: QueryableDataset<'a>> EvalDataset<'a, D> {
                 cancellation_token.ensure_alive()?;
                 r.map_err(|e| QueryEvaluationError::Dataset(Box::new(e)))
             })
+    }
+
+    /// An estimate of the count of the quads of a pattern in all the graphs, `None` if the dataset
+    /// of the query is only some of them
+    fn estimate_quads(
+        &self,
+        subject: Option<&D::InternalTerm>,
+        predicate: Option<&D::InternalTerm>,
+        object: Option<&D::InternalTerm>,
+    ) -> Option<usize> {
+        if self.specification.default.is_some() || self.specification.named.is_some() {
+            return None;
+        }
+        self.dataset
+            .estimate_internal_quads_for_pattern(subject, predicate, object)
     }
 
     fn internal_quads_for_pattern(
@@ -454,8 +469,16 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
     /// A quad pattern with an error of the dataset has none: the evaluation gives the error.
     pub fn statistics(&self, pattern: &GraphPattern) -> Statistics {
         const SUBJECTS: usize = 16;
+        /// The most quads of a term that are counted: for more of them, it is an estimate
+        const COUNTED_BY_TERM: usize = 100;
         let mut statistics = Statistics::default();
-        for constants in Statistics::patterns_of(pattern) {
+        let (quads, paths) = Statistics::patterns_of(pattern);
+        for constants in paths {
+            if let Some(path_statistics) = self.path_statistics(&constants) {
+                statistics.insert_path(constants, path_statistics);
+            }
+        }
+        for constants in quads {
             let term = |term: &Option<GroundTermPattern>| match term {
                 None => Some(None),
                 Some(GroundTermPattern::NamedNode(term)) => {
@@ -505,16 +528,88 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     .sum::<usize>();
                 mean(count, some.count())
             };
+            // The mean count of the quads of a term of one of a few of the quads
+            let of_quad = |terms: Vec<&D::InternalTerm>, is_subject: bool| {
+                let mut sum = 0;
+                let step = max(terms.len() / SUBJECTS, 1);
+                let some = terms.into_iter().step_by(step).take(SUBJECTS);
+                let count = max(some.len(), 1);
+                for term in some {
+                    let (subject, object) = if is_subject {
+                        (Some(term), object.as_ref())
+                    } else {
+                        (subject.as_ref(), Some(term))
+                    };
+                    let quads = self
+                        .dataset
+                        .internal_quads_for_pattern(
+                            subject,
+                            predicate.as_ref(),
+                            object,
+                            (!constants.named_graph).then_some(None),
+                        )
+                        .take(COUNTED_BY_TERM)
+                        .count();
+                    sum += if quads < COUNTED_BY_TERM {
+                        quads
+                    } else {
+                        self.dataset
+                            .estimate_quads(subject, predicate.as_ref(), object)
+                            .map_or(quads, |estimate| max(quads, estimate))
+                    };
+                }
+                sum.div_ceil(count)
+            };
+            let per_object = mean(sample.len(), objects.len());
+            let per_subject_of_quad = max(
+                per_subject,
+                of_quad(sample.iter().map(|q| &q.subject).collect(), true),
+            );
+            let per_object_of_quad = max(
+                per_object,
+                of_quad(sample.iter().map(|q| &q.object).collect(), false),
+            );
             statistics.insert(
                 constants,
                 QuadPatternStatistics {
-                    size: whole.then_some(sample.len()),
+                    size: if whole {
+                        Some(sample.len())
+                    } else {
+                        self.dataset
+                            .estimate_quads(subject.as_ref(), predicate.as_ref(), object.as_ref())
+                            .map(|size| max(size, COUNTED_QUADS))
+                    },
                     per_subject,
-                    per_object: mean(sample.len(), objects.len()),
+                    per_object,
+                    per_subject_of_quad,
+                    per_object_of_quad,
                 },
             );
         }
         statistics
+    }
+
+    /// The statistics of a property path, for a path on named graphs the ones on the default graph
+    fn path_statistics(&self, constants: &PathConstants) -> Option<QuadPatternStatistics> {
+        let term = |term: &Option<GroundTermPattern>| match term {
+            None => Some(None),
+            Some(GroundTermPattern::NamedNode(term)) => {
+                self.encode_term(term.clone()).ok().map(Some)
+            }
+            Some(GroundTermPattern::Literal(term)) => self.encode_term(term.clone()).ok().map(Some),
+            Some(_) => None,
+        };
+        let path = self.encode_property_path(&constants.path).ok()?;
+        PathEvaluator::new(self.dataset.clone())
+            .statistics(
+                &path,
+                term(&constants.subject)?.as_ref(),
+                term(&constants.object)?.as_ref(),
+            )
+            .ok()
+            .filter(|statistics| {
+                !constants.named_graph || statistics.per_subject > 0 && statistics.per_object > 0
+            })
     }
 
     pub fn evaluate_select(
@@ -922,7 +1017,12 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                     None
                 };
                 let dataset = self.dataset.clone();
+                let path_eval = PathEvaluator::new(dataset.clone());
                 Rc::new(move |from| {
+                    // A closure in memory asks the dataset for nothing
+                    if let Err(e) = dataset.cancellation_token.ensure_alive() {
+                        return Box::new(once(Err(e)));
+                    }
                     let input_subject = match subject_selector.get_pattern_value(
                         &from,
                         #[cfg(feature = "sparql-12")]
@@ -931,9 +1031,7 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
                         Ok(value) => value,
                         Err(e) => return Box::new(once(Err(e))),
                     };
-                    let path_eval = PathEvaluator {
-                        dataset: dataset.clone(),
-                    };
+                    let path_eval = path_eval.clone();
                     let input_object = match object_selector.get_pattern_value(
                         &from,
                         #[cfg(feature = "sparql-12")]
@@ -3096,9 +3194,433 @@ pub enum PropertyPath<T> {
 
 struct PathEvaluator<'a, D: QueryableDataset<'a>> {
     dataset: EvalDataset<'a, D>,
+    /// The closures of the paths of this evaluator that it already has, for its whole life: a path
+    /// is often evaluated from the same terms again, and from different ones to the same terms.
+    closures: Rc<RefCell<Closures<D::InternalTerm>>>,
+}
+
+/// One closure: of a path, by its address, in the direction to its starts or not, with the term
+/// itself or not, in a graph and from a term
+type ClosureKey<T> = (*const PropertyPath<T>, bool, bool, Option<T>, T);
+
+struct Closures<T> {
+    /// The terms at the end of one step of a path
+    steps: FxHashMap<ClosureKey<T>, Rc<[T]>>,
+    /// The terms that a path of any length reaches
+    reached: FxHashMap<ClosureKey<T>, Rc<FxHashSet<T>>>,
+    /// The count of the starts for which a term was looked up as the end of a closure
+    ends: FxHashMap<ClosureKey<T>, usize>,
+    /// The count of the terms in the maps
+    size: usize,
+}
+
+impl<T: Eq + Hash> Closures<T> {
+    /// The most terms in the maps
+    const CAPACITY: usize = 3_000_000;
+
+    fn new() -> Self {
+        Self {
+            steps: FxHashMap::default(),
+            reached: FxHashMap::default(),
+            ends: FxHashMap::default(),
+            size: 0,
+        }
+    }
+
+    fn make_room(&mut self, terms: usize) {
+        if self.size + terms > Self::CAPACITY {
+            *self = Self::new();
+        }
+        self.size += terms + 1;
+    }
+}
+
+/// Which terms a closure has: the ends from a start, or the starts to an end
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Direction {
+    From,
+    To,
 }
 
 impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
+    /// The most terms of a closure that is computed for only one of its terms
+    const SMALL_CLOSURE: usize = 10_000;
+
+    fn new(dataset: EvalDataset<'a, D>) -> Self {
+        Self {
+            dataset,
+            closures: Rc::new(RefCell::new(Closures::new())),
+        }
+    }
+
+    /// The terms at the end of one step of a path from a term
+    fn steps(
+        &self,
+        path: &Rc<PropertyPath<D::InternalTerm>>,
+        direction: Direction,
+        term: &D::InternalTerm,
+        graph_name: Option<&D::InternalTerm>,
+    ) -> Result<Rc<[D::InternalTerm]>, QueryEvaluationError> {
+        let key = (
+            Rc::as_ptr(path),
+            direction == Direction::To,
+            false,
+            graph_name.cloned(),
+            term.clone(),
+        );
+        if let Some(steps) = self.closures.borrow().steps.get(&key) {
+            return Ok(Rc::clone(steps));
+        }
+        let steps = match direction {
+            Direction::From => self.eval_from_in_graph(path, term, graph_name),
+            Direction::To => self.eval_to_in_graph(path, term, graph_name),
+        }
+        .collect::<Result<Rc<[_]>, _>>()?;
+        let mut closures = self.closures.borrow_mut();
+        closures.make_room(steps.len());
+        closures.steps.insert(key, Rc::clone(&steps));
+        Ok(steps)
+    }
+
+    /// The terms that a path of any length reaches from a term, `None` for more than `limit`
+    fn closure(
+        &self,
+        path: &Rc<PropertyPath<D::InternalTerm>>,
+        direction: Direction,
+        with_itself: bool,
+        term: &D::InternalTerm,
+        graph_name: Option<&D::InternalTerm>,
+        limit: usize,
+    ) -> Result<Option<Rc<FxHashSet<D::InternalTerm>>>, QueryEvaluationError> {
+        let key = (
+            Rc::as_ptr(path),
+            direction == Direction::To,
+            with_itself,
+            graph_name.cloned(),
+            term.clone(),
+        );
+        if let Some(reached) = self.closures.borrow().reached.get(&key) {
+            return Ok(Some(Rc::clone(reached)));
+        }
+        let mut reached = FxHashSet::default();
+        let mut todo = Vec::new();
+        if with_itself {
+            if self.is_subject_or_object_in_graph(term, graph_name)? {
+                reached.insert(term.clone());
+                todo.push(term.clone());
+            }
+        } else {
+            for next in self.steps(path, direction, term, graph_name)?.iter() {
+                if reached.insert(next.clone()) {
+                    todo.push(next.clone());
+                }
+            }
+        }
+        while let Some(term) = todo.pop() {
+            for next in self.steps(path, direction, &term, graph_name)?.iter() {
+                if !reached.contains(next) {
+                    if reached.len() >= limit {
+                        return Ok(None);
+                    }
+                    reached.insert(next.clone());
+                    todo.push(next.clone());
+                }
+            }
+        }
+        let reached = Rc::new(reached);
+        let mut closures = self.closures.borrow_mut();
+        closures.make_room(reached.len());
+        closures.reached.insert(key, Rc::clone(&reached));
+        Ok(Some(reached))
+    }
+
+    /// The terms that a path of any length reaches from a term
+    fn eval_closure(
+        &self,
+        path: &Rc<PropertyPath<D::InternalTerm>>,
+        direction: Direction,
+        with_itself: bool,
+        term: &D::InternalTerm,
+        graph_name: Option<&D::InternalTerm>,
+    ) -> Box<dyn Iterator<Item = Result<D::InternalTerm, QueryEvaluationError>> + 'a> {
+        match self.closure(path, direction, with_itself, term, graph_name, usize::MAX) {
+            Ok(Some(reached)) => Box::new(
+                reached
+                    .iter()
+                    .cloned()
+                    .map(Ok)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            ),
+            Ok(None) => Box::new(empty()),
+            Err(error) => Box::new(once(Err(error))),
+        }
+    }
+
+    /// Whether a path of any length has a start and an end
+    fn is_in_closure(
+        &self,
+        path: &Rc<PropertyPath<D::InternalTerm>>,
+        with_itself: bool,
+        start: &D::InternalTerm,
+        end: &D::InternalTerm,
+        graph_name: Option<&D::InternalTerm>,
+    ) -> Result<bool, QueryEvaluationError> {
+        /// The count of the starts of one end from which the closure of the end is computed
+        const STARTS: usize = 4;
+
+        let key = |direction: Direction, term: &D::InternalTerm| {
+            (
+                Rc::as_ptr(path),
+                direction == Direction::To,
+                with_itself,
+                graph_name.cloned(),
+                term.clone(),
+            )
+        };
+        let end_key = key(Direction::To, end);
+        let starts = {
+            let mut closures = self.closures.borrow_mut();
+            if let Some(reached) = closures.reached.get(&end_key) {
+                return Ok(reached.contains(start));
+            }
+            if let Some(reached) = closures.reached.get(&key(Direction::From, start)) {
+                return Ok(reached.contains(end));
+            }
+            let starts = closures.ends.entry(end_key).or_insert(0);
+            *starts += 1;
+            *starts
+        };
+        if starts == STARTS {
+            if let Some(reached) = self.closure(
+                path,
+                Direction::To,
+                with_itself,
+                end,
+                graph_name,
+                Self::SMALL_CLOSURE,
+            )? {
+                return Ok(reached.contains(start));
+            }
+        }
+        if let Some(reached) = self.closure(
+            path,
+            Direction::From,
+            with_itself,
+            start,
+            graph_name,
+            Self::SMALL_CLOSURE,
+        )? {
+            return Ok(reached.contains(end));
+        }
+        if with_itself && start == end {
+            return self.is_subject_or_object_in_graph(start, graph_name);
+        }
+        look_in_transitive_closure(
+            self.eval_from_in_graph(path, start, graph_name),
+            move |e| self.eval_from_in_graph(path, &e, graph_name),
+            end,
+        )
+    }
+
+    /// The statistics of a path, from its evaluation at a few of its ends
+    fn statistics(
+        &self,
+        path: &PropertyPath<D::InternalTerm>,
+        start: Option<&D::InternalTerm>,
+        end: Option<&D::InternalTerm>,
+    ) -> Result<QuadPatternStatistics, QueryEvaluationError> {
+        /// The most solutions of an end that are counted
+        const SOLUTIONS: usize = 300;
+        /// The size of an end with more solutions
+        const UNCOUNTED: usize = 100_000;
+
+        let count = |direction: Direction, term: &D::InternalTerm| {
+            self.count_solutions(path, direction, term, SOLUTIONS)
+        };
+        // The geometric and the arithmetic mean: a few terms, like the end of each list, may have
+        // most of the solutions
+        let means = |direction: Direction| {
+            let mut terms = self.some_ends(path, direction)?;
+            if matches!(
+                path,
+                PropertyPath::ZeroOrMore(_) | PropertyPath::OneOrMore(_)
+            ) {
+                // Each term of the path is a start and an end
+                terms.extend(self.some_ends(
+                    path,
+                    match direction {
+                        Direction::From => Direction::To,
+                        Direction::To => Direction::From,
+                    },
+                )?);
+            }
+            let float = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+            let (mut logarithms, mut sum) = (0., 0);
+            for term in &terms {
+                let count = count(direction, term)?.max(1);
+                logarithms += float(count).ln();
+                sum += count;
+            }
+            let terms = terms.len().max(1);
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let geometric = (logarithms / float(terms)).exp().ceil() as usize;
+            Ok::<_, QueryEvaluationError>((geometric, sum.div_ceil(terms)))
+        };
+        let of_constant = |size: usize| if size < SOLUTIONS { size } else { UNCOUNTED };
+        let (size, (per_subject, per_subject_of_quad), (per_object, per_object_of_quad)) =
+            match (start, end) {
+                (Some(_), Some(_)) => (Some(1), (1, 1), (1, 1)),
+                (Some(start), None) => {
+                    let size = of_constant(count(Direction::From, start)?);
+                    (Some(size), (size, size), (1, 1))
+                }
+                (None, Some(end)) => {
+                    let size = of_constant(count(Direction::To, end)?);
+                    (Some(size), (1, 1), (size, size))
+                }
+                (None, None) => (None, means(Direction::From)?, means(Direction::To)?),
+            };
+        Ok(QuadPatternStatistics {
+            size,
+            per_subject,
+            per_object,
+            per_subject_of_quad,
+            per_object_of_quad,
+        })
+    }
+
+    /// The count of the solutions of a path from a term, at most `limit`
+    fn count_solutions(
+        &self,
+        path: &PropertyPath<D::InternalTerm>,
+        direction: Direction,
+        term: &D::InternalTerm,
+        limit: usize,
+    ) -> Result<usize, QueryEvaluationError> {
+        Ok(match path {
+            PropertyPath::ZeroOrMore(p) | PropertyPath::OneOrMore(p) => self
+                .closure(
+                    p,
+                    direction,
+                    matches!(path, PropertyPath::ZeroOrMore(_)),
+                    term,
+                    None,
+                    limit,
+                )?
+                .map_or(limit, |reached| reached.len()),
+            PropertyPath::Reverse(p) => self.count_solutions(
+                p,
+                match direction {
+                    Direction::From => Direction::To,
+                    Direction::To => Direction::From,
+                },
+                term,
+                limit,
+            )?,
+            PropertyPath::Alternative(a, b) => {
+                let first = self.count_solutions(a, direction, term, limit)?;
+                first + self.count_solutions(b, direction, term, limit - first.min(limit))?
+            }
+            PropertyPath::Sequence(a, b) => {
+                let (first, second) = match direction {
+                    Direction::From => (a, b),
+                    Direction::To => (b, a),
+                };
+                let mut count = 0;
+                for middle in self.some_solutions(first, direction, term, limit)? {
+                    count += self.count_solutions(second, direction, &middle, limit - count)?;
+                    if count >= limit {
+                        break;
+                    }
+                }
+                count
+            }
+            PropertyPath::ZeroOrOne(p) => 1 + self.count_solutions(p, direction, term, limit)?,
+            PropertyPath::Path(_) | PropertyPath::NegatedPropertySet(_) => {
+                self.some_solutions(path, direction, term, limit)?.len()
+            }
+        })
+    }
+
+    /// At most `limit` solutions of a path from a term
+    fn some_solutions(
+        &self,
+        path: &PropertyPath<D::InternalTerm>,
+        direction: Direction,
+        term: &D::InternalTerm,
+        limit: usize,
+    ) -> Result<Vec<D::InternalTerm>, QueryEvaluationError> {
+        if let PropertyPath::ZeroOrMore(p) | PropertyPath::OneOrMore(p) = path {
+            let with_itself = matches!(path, PropertyPath::ZeroOrMore(_));
+            return Ok(
+                match self.closure(p, direction, with_itself, term, None, limit)? {
+                    Some(reached) => reached.iter().cloned().collect(),
+                    None => vec![term.clone(); limit],
+                },
+            );
+        }
+        match direction {
+            Direction::From => self.eval_from_in_graph(path, term, None),
+            Direction::To => self.eval_to_in_graph(path, term, None),
+        }
+        .take(limit)
+        .collect()
+    }
+
+    /// A few of the starts of a path, or of its ends
+    fn some_ends(
+        &self,
+        path: &PropertyPath<D::InternalTerm>,
+        direction: Direction,
+    ) -> Result<Vec<D::InternalTerm>, QueryEvaluationError> {
+        const QUADS: usize = 400;
+        const TERMS: usize = 8;
+
+        let of_predicate = |predicate: Option<&D::InternalTerm>| {
+            let mut terms = Vec::new();
+            for quad in self
+                .dataset
+                .internal_quads_for_pattern(None, predicate, None, Some(None))
+                .take(QUADS)
+            {
+                let quad = quad?;
+                let term = match direction {
+                    Direction::From => quad.subject,
+                    Direction::To => quad.object,
+                };
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+            }
+            let step = max(terms.len() / TERMS, 1);
+            Ok(terms.into_iter().step_by(step).take(TERMS).collect())
+        };
+        match path {
+            PropertyPath::Path(p) => of_predicate(Some(p)),
+            PropertyPath::NegatedPropertySet(_) => of_predicate(None),
+            PropertyPath::Reverse(p) => self.some_ends(
+                p,
+                match direction {
+                    Direction::From => Direction::To,
+                    Direction::To => Direction::From,
+                },
+            ),
+            PropertyPath::Sequence(a, b) => match direction {
+                Direction::From => self.some_ends(a, direction),
+                Direction::To => self.some_ends(b, direction),
+            },
+            PropertyPath::Alternative(a, b) => {
+                let mut terms = self.some_ends(a, direction)?;
+                terms.extend(self.some_ends(b, direction)?);
+                Ok(terms.into_iter().step_by(2).collect())
+            }
+            PropertyPath::ZeroOrMore(p)
+            | PropertyPath::OneOrMore(p)
+            | PropertyPath::ZeroOrOne(p) => self.some_ends(p, direction),
+        }
+    }
+
     fn eval_closed_in_graph(
         &self,
         path: &PropertyPath<D::InternalTerm>,
@@ -3131,22 +3653,8 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                 self.eval_closed_in_graph(a, start, end, graph_name)?
                     || self.eval_closed_in_graph(b, start, end, graph_name)?
             }
-            PropertyPath::ZeroOrMore(p) => {
-                if start == end {
-                    self.is_subject_or_object_in_graph(start, graph_name)?
-                } else {
-                    look_in_transitive_closure(
-                        self.eval_from_in_graph(p, start, graph_name),
-                        move |e| self.eval_from_in_graph(p, &e, graph_name),
-                        end,
-                    )?
-                }
-            }
-            PropertyPath::OneOrMore(p) => look_in_transitive_closure(
-                self.eval_from_in_graph(p, start, graph_name),
-                move |e| self.eval_from_in_graph(p, &e, graph_name),
-                end,
-            )?,
+            PropertyPath::ZeroOrMore(p) => self.is_in_closure(p, true, start, end, graph_name)?,
+            PropertyPath::OneOrMore(p) => self.is_in_closure(p, false, start, end, graph_name)?,
             PropertyPath::ZeroOrOne(p) => {
                 if start == end {
                     self.is_subject_or_object_in_graph(start, graph_name)
@@ -3299,23 +3807,10 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                     .chain(self.eval_from_in_graph(b, start, graph_name)),
             )),
             PropertyPath::ZeroOrMore(p) => {
-                self.run_if_term_is_a_graph_node(start, graph_name, || {
-                    let eval = self.clone();
-                    let p = Rc::clone(p);
-                    let graph_name2 = graph_name.cloned();
-                    transitive_closure(Some(Ok(start.clone())), move |e| {
-                        eval.eval_from_in_graph(&p, &e, graph_name2.as_ref())
-                    })
-                })
+                self.eval_closure(p, Direction::From, true, start, graph_name)
             }
             PropertyPath::OneOrMore(p) => {
-                let eval = self.clone();
-                let p = Rc::clone(p);
-                let graph_name2 = graph_name.cloned();
-                Box::new(transitive_closure(
-                    self.eval_from_in_graph(&p, start, graph_name),
-                    move |e| eval.eval_from_in_graph(&p, &e, graph_name2.as_ref()),
-                ))
+                self.eval_closure(p, Direction::From, false, start, graph_name)
             }
             PropertyPath::ZeroOrOne(p) => {
                 self.run_if_term_is_a_graph_node(start, graph_name, || {
@@ -3465,23 +3960,10 @@ impl<'a, D: QueryableDataset<'a>> PathEvaluator<'a, D> {
                     .chain(self.eval_to_in_graph(b, end, graph_name)),
             )),
             PropertyPath::ZeroOrMore(p) => {
-                self.run_if_term_is_a_graph_node(end, graph_name, || {
-                    let eval = self.clone();
-                    let p = Rc::clone(p);
-                    let graph_name2 = graph_name.cloned();
-                    transitive_closure(Some(Ok(end.clone())), move |e| {
-                        eval.eval_to_in_graph(&p, &e, graph_name2.as_ref())
-                    })
-                })
+                self.eval_closure(p, Direction::To, true, end, graph_name)
             }
             PropertyPath::OneOrMore(p) => {
-                let eval = self.clone();
-                let p = Rc::clone(p);
-                let graph_name2 = graph_name.cloned();
-                Box::new(transitive_closure(
-                    self.eval_to_in_graph(&p, end, graph_name),
-                    move |e| eval.eval_to_in_graph(&p, &e, graph_name2.as_ref()),
-                ))
+                self.eval_closure(p, Direction::To, false, end, graph_name)
             }
             PropertyPath::ZeroOrOne(p) => self.run_if_term_is_a_graph_node(end, graph_name, || {
                 hash_deduplicate(
@@ -3872,6 +4354,7 @@ impl<'a, D: QueryableDataset<'a>> Clone for PathEvaluator<'a, D> {
     fn clone(&self) -> Self {
         Self {
             dataset: self.dataset.clone(),
+            closures: Rc::clone(&self.closures),
         }
     }
 }

@@ -85,6 +85,18 @@ pub trait QueryableDataset<'a>: Sized + 'a {
 
     // Optional methods that can be overridden for better performances
 
+    /// An estimate of the count of the quads of a pattern in all the graphs, without a read of them.
+    ///
+    /// The optimizer takes it for the patterns with too many quads to count.
+    fn estimate_internal_quads_for_pattern(
+        &self,
+        _subject: Option<&Self::InternalTerm>,
+        _predicate: Option<&Self::InternalTerm>,
+        _object: Option<&Self::InternalTerm>,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Builds an [`ExpressionTerm`] from an internal term
     fn externalize_expression_term(
         &self,

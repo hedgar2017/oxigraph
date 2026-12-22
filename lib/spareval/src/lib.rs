@@ -32,6 +32,7 @@ use oxsdatatypes::{DateTime, DayTimeDuration, Float};
 use spargebra::Query;
 use spargebra::algebra::QueryDataset;
 use spargebra::term::{GroundQuadPattern, QuadPattern};
+pub use sparopt::JoinStrategy;
 use sparopt::algebra::GraphPattern;
 use sparopt::{Optimizer, Statistics};
 use std::collections::HashMap;
@@ -72,6 +73,7 @@ pub struct QueryEvaluator {
     custom_aggregate_functions: CustomAggregateFunctionRegistry,
     without_optimizations: bool,
     dataset_statistics: bool,
+    join_strategy: Option<JoinStrategy>,
     run_stats: bool,
     cancellation_token: Option<CancellationToken>,
 }
@@ -341,6 +343,15 @@ impl QueryEvaluator {
         self
     }
 
+    /// How the order of the joins is chosen, by default the cheapest one with statistics of the
+    /// dataset and only by look ups without them.
+    #[inline]
+    #[must_use]
+    pub fn with_join_strategy(mut self, strategy: JoinStrategy) -> Self {
+        self.join_strategy = Some(strategy);
+        self
+    }
+
     /// The pattern of a query after the optimizations
     fn planned<'a, D: QueryableDataset<'a>>(
         &self,
@@ -355,7 +366,12 @@ impl QueryEvaluator {
         } else {
             Statistics::default()
         };
-        Optimizer::optimize_graph_pattern_with(pattern, &statistics)
+        let strategy = self.join_strategy.unwrap_or(if self.dataset_statistics {
+            JoinStrategy::Cheapest
+        } else {
+            JoinStrategy::Lookups
+        });
+        Optimizer::optimize_graph_pattern_with(pattern, &statistics.with_strategy(strategy))
     }
 
     /// Compute statistics during evaluation and fills them in the explanation tree.

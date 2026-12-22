@@ -500,6 +500,40 @@ impl<'a> RocksDbStorageReader<'a> {
         }
     }
 
+    /// An estimate of the count of the quads of a pattern in all the graphs
+    pub fn estimate_quads_for_pattern(
+        &self,
+        subject: Option<&EncodedTerm>,
+        predicate: Option<&EncodedTerm>,
+        object: Option<&EncodedTerm>,
+    ) -> Result<u64, StorageError> {
+        let storage = &self.storage;
+        let (named, default, prefix) = match (subject, predicate, object) {
+            (None, None, None) => (&storage.spog_cf, &storage.dspo_cf, Vec::new()),
+            (Some(s), None, None) => (&storage.spog_cf, &storage.dspo_cf, encode_term(s)),
+            (Some(s), Some(p), None) => {
+                (&storage.spog_cf, &storage.dspo_cf, encode_term_pair(s, p))
+            }
+            (Some(s), Some(p), Some(o)) => (
+                &storage.spog_cf,
+                &storage.dspo_cf,
+                encode_term_triple(s, p, o),
+            ),
+            (None, Some(p), None) => (&storage.posg_cf, &storage.dpos_cf, encode_term(p)),
+            (None, Some(p), Some(o)) => {
+                (&storage.posg_cf, &storage.dpos_cf, encode_term_pair(p, o))
+            }
+            (None, None, Some(o)) => (&storage.ospg_cf, &storage.dosp_cf, encode_term(o)),
+            (Some(s), None, Some(o)) => {
+                (&storage.ospg_cf, &storage.dosp_cf, encode_term_pair(o, s))
+            }
+        };
+        Ok(self
+            .reader
+            .estimate_len(named, &prefix)?
+            .saturating_add(self.reader.estimate_len(default, &prefix)?))
+    }
+
     pub fn quads(&self) -> RocksDbChainedDecodingQuadIterator<'a> {
         RocksDbChainedDecodingQuadIterator::pair(self.dspo_quads(&[]), self.gspo_quads(&[]))
     }
